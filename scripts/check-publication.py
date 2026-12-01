@@ -5,10 +5,10 @@ import re
 import subprocess
 import sys
 
-ALLOWED_ROOTS = {"Assets", "BrowserExtension", "Distribution", "Sources", "Tests", "scripts", "docs", ".github"}
+ALLOWED_ROOTS = {"Assets", "BrowserExtension", "Distribution", "Sources", "Tests", "scripts", "docs", ".github", "android"}
 ALLOWED_FILES = {".gitleaks.toml", ".gitignore", ".gitattributes", "Package.swift", "Package.resolved", "README.md", "LICENSE", "NOTICE", "SECURITY.md", "CHANGELOG.md"}
-FORBIDDEN_SUFFIXES = {".pdf", ".sqlite", ".db", ".log", ".jsonl", ".har", ".pem", ".key", ".p12", ".pfx", ".dmg", ".zip", ".gz"}
-FORBIDDEN_PARTS = {".build", "dist", ".DS_Store", "node_modules", "BrowserInbox", "Documents", "PaperDesk Library", "__pycache__"}
+FORBIDDEN_SUFFIXES = {".pdf", ".sqlite", ".db", ".log", ".jsonl", ".har", ".pem", ".key", ".p12", ".pfx", ".dmg", ".zip", ".gz", ".apk", ".aab", ".jks", ".keystore"}
+FORBIDDEN_PARTS = {".build", "dist", ".DS_Store", "node_modules", "BrowserInbox", "Documents", "PaperDesk Library", "__pycache__", ".gradle", ".kotlin", "build", "local.properties"}
 IDENTITY = re.compile(rb"/(?:Users|home)/[A-Za-z0-9_.-]+/|/var/folders/[a-z0-9/]+")
 
 

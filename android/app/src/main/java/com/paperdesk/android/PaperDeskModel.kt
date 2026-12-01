@@ -1,0 +1,180 @@
+package com.paperdesk.android
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.net.Uri
+import android.util.Base64
+import android.util.Size
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.pdf.PdfDocument
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+
+class PaperDeskApplication : Application() {
+    val library by lazy { LibraryStore(this) }
+    val vault by lazy { CredentialVault(this) }
+}
+
+data class AppState(val library: Library = Library(), val tasks: List<ImportTask> = emptyList(),
+    val paper: Paper? = null, val pdf: PdfDocument? = null, val loading: Boolean = false,
+    val page: Int = 0, val pages: Map<Int, String> = emptyMap(), val notes: List<Note> = emptyList(),
+    val messages: List<Message> = emptyList(), val sending: Boolean = false, val error: String? = null,
+    val settings: ModelSettings = ModelSettings(), val pendingUris: List<Uri> = emptyList(),
+    val searchMatches: Set<String> = emptySet())
+
+class PaperDeskModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as PaperDeskApplication
+    val store = app.library
+    val vault = app.vault
+    private val client = ModelClient()
+    private val mutable = MutableStateFlow(AppState(settings = vault.settings()))
+    val state = mutable.asStateFlow()
+    private var opening: Job? = null
+    private var chatting: Job? = null
+    private var search: Job? = null
+    private var position: Job? = null
+    private val imports = mutableMapOf<String, Job>()
+    init { refresh() }
+    private fun refresh() { viewModelScope.launch(Dispatchers.IO) { try { mutable.update { it.copy(library = store.library()) } } catch (_: Exception) { error("无法打开本地书库。请勿清除应用数据，先检查存储空间。") } } }
+    fun error(value: String?) { mutable.update { it.copy(error = value) } }
+    fun importPrompt(uris: List<Uri>) { mutable.update { it.copy(pendingUris = uris.filter { uri -> uri.scheme == "content" }.distinct().take(20)) } }
+    fun dismissImport() { mutable.update { it.copy(pendingUris = emptyList()) } }
+    fun import(folder: String?) {
+        val uris = state.value.pendingUris; dismissImport()
+        for (uri in uris) {
+            val task = ImportTask(title = "导入的 PDF")
+            mutable.update { it.copy(tasks = (it.tasks + task).takeLast(100)) }
+            imports[task.id] = viewModelScope.launch {
+                try {
+                    val title = withContext(Dispatchers.IO) { store.displayName(uri) }
+                    updateTask(task.id) { it.copy(title = title) }
+                    val (paper, created) = store.import(uri, folder) { progress, detail -> updateTask(task.id) { it.copy(progress = progress, detail = detail) } }
+                    updateTask(task.id) { it.copy(progress = 1f, done = true, detail = if (created) "已导入 · ${paper.pageCount} 页" else "已在书库中，保留原分类") }
+                    refresh()
+                } catch (_: CancellationException) { updateTask(task.id) { it.copy(done = true, detail = "已停止；已入库的文件保留") }; refresh() }
+                catch (e: Exception) { updateTask(task.id) { it.copy(done = true, failed = true, detail = when (e) {
+                    is androidx.pdf.PdfPasswordException -> "暂不支持加密 PDF，请先解除文档密码。"
+                    is IllegalArgumentException, is IllegalStateException -> e.message ?: "无法导入 PDF。"
+                    else -> "导入失败，请确认是可读的 PDF，并检查存储空间。"
+                }) } }
+                finally { imports.remove(task.id) }
+            }
+        }
+    }
+    private fun updateTask(id: String, update: (ImportTask) -> ImportTask) { mutable.update { it.copy(tasks = it.tasks.map { task -> if (task.id == id) update(task) else task }) } }
+    fun cancelImport(id: String) { imports[id]?.cancel() }
+    fun clearFinished() { mutable.update { it.copy(tasks = it.tasks.filterNot { task -> task.done }) } }
+    suspend fun createFolder(name: String, parentId: String?): Folder {
+        val folder = store.createFolder(name, parentId)
+        val library = withContext(Dispatchers.IO) { store.library() }
+        mutable.update { it.copy(library = library) }; return folder
+    }
+    fun move(paper: Paper, folder: String?) { viewModelScope.launch { try { store.move(paper, folder); refresh() } catch (e: Exception) { error(e.message) } } }
+    fun search(text: String) {
+        search?.cancel(); search = viewModelScope.launch(Dispatchers.IO) {
+            if (text.isBlank()) mutable.update { it.copy(searchMatches = emptySet()) }
+            else { delay(250); val matches = store.matchingPapers(text.trim()); mutable.update { it.copy(searchMatches = matches) } }
+        }
+    }
+    fun open(paper: Paper) {
+        closeReader(); mutable.update { it.copy(paper = paper, page = paper.page, loading = true) }
+        opening = viewModelScope.launch {
+            var document: PdfDocument? = null
+            try {
+                document = store.open(paper)
+                val pages = withContext(Dispatchers.IO) { store.pages(paper.id) }
+                val notes = withContext(Dispatchers.IO) { store.notes(paper.id) }
+                val history = withContext(Dispatchers.IO) { store.messages(paper.id) }
+                mutable.update { it.copy(pdf = document, pages = pages, notes = notes, messages = history, loading = false) }
+                document = null // State now owns its lifetime.
+            } catch (_: CancellationException) { }
+            catch (_: Exception) { mutable.update { it.copy(loading = false, error = "无法打开 PDF，请重新导入原始文件。") } }
+            finally { document?.close() }
+        }
+    }
+    fun closeReader() {
+        opening?.cancel(); stop(); position?.cancel()
+        val old = state.value
+        if (old.paper != null) viewModelScope.launch(Dispatchers.IO) { store.position(old.paper, old.page); refresh() }
+        old.pdf?.close()
+        mutable.update { it.copy(paper = null, pdf = null, pages = emptyMap(), notes = emptyList(), messages = emptyList(), sending = false, loading = false,
+            library = it.library.copy(papers = it.library.papers.map { paper -> if (paper.id == old.paper?.id) paper.copy(page = old.page) else paper })) }
+    }
+    fun page(page: Int) {
+        val paper = state.value.paper ?: return
+        val value = page.coerceIn(0, paper.pageCount - 1); mutable.update { it.copy(page = value) }
+        position?.cancel(); position = viewModelScope.launch(Dispatchers.IO) { delay(300); store.position(paper, value) }
+    }
+    fun addNote(body: String, selection: List<Source> = emptyList()) {
+        val paper = state.value.paper ?: return; val page = selection.firstOrNull()?.page ?: state.value.page
+        if (body.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                store.save(Note(paperId = paper.id, page = page, quote = selection.joinToString("\n") { it.text }.take(20_000), body = body.trim().take(40_000)))
+                val notes = store.notes(paper.id); mutable.update { if (it.paper?.id == paper.id) it.copy(notes = notes) else it }
+            } catch (_: Exception) { error("笔记保存失败，请检查存储空间。") }
+        }
+    }
+    fun deleteNote(note: Note) { viewModelScope.launch(Dispatchers.IO) { store.deleteNote(note.id); mutable.update { it.copy(notes = it.notes.filterNot { n -> n.id == note.id }) } } }
+    suspend fun saveSettings(settings: ModelSettings, key: String) {
+        withContext(Dispatchers.IO) { vault.save(settings, key) }
+        mutable.update { it.copy(settings = vault.settings()) }
+    }
+    fun stop() { chatting?.cancel(); chatting = null }
+    fun send(question: String, scope: Scope, selection: List<Source>) {
+        val before = state.value; val paper = before.paper ?: return; val pdf = before.pdf ?: return
+        if (question.isBlank() || before.sending) return
+        mutable.update { it.copy(sending = true) }
+        chatting = viewModelScope.launch {
+            var answer: Message? = null
+            try {
+                require(question.length <= 12_000) { "问题过长，请控制在 12,000 字以内。" }
+                val key = withContext(Dispatchers.IO) { vault.read(before.settings.baseUrl) }
+                val sources = ContextBuilder.build(question, scope, before.page, before.pages, selection).toMutableList()
+                val image = if (before.settings.sendImage) {
+                    val info = pdf.getPageInfo(before.page)
+                    val width = 1000; val height = (width.toFloat() * info.height / info.width).toInt().coerceIn(1, 2000)
+                    val encoded = pdf.getPageBitmapSource(before.page).use { source ->
+                        val bitmap = source.getBitmap(Size(width, height))
+                        try { withContext(Dispatchers.IO) { ByteArrayOutputStream().use { bytes -> bitmap.compress(Bitmap.CompressFormat.JPEG, 80, bytes); Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP) } } }
+                        finally { bitmap.recycle() }
+                    }
+                    if (sources.none { it.page == before.page }) sources.add(Source(before.page, "（本轮附带此页图片）"))
+                    encoded
+                } else null
+                require(sources.isNotEmpty() || selection.isNotEmpty()) { "此 PDF 没有可提取的正文，或系统不支持文本提取。可在模型设置中启用当前页图片，并选择视觉模型。" }
+                val request = client.request(before.settings, key, question.trim(), sources, before.messages, image)
+                val user = Message(paperId = paper.id, role = "user", text = question.trim())
+                val assistant = Message(paperId = paper.id, role = "assistant", text = "", sources = sources, status = "streaming")
+                answer = assistant
+                withContext(Dispatchers.IO) { store.save(user) }
+                mutable.update { it.copy(messages = it.messages + user + assistant) }
+                val result = client.stream(request) { text ->
+                    answer = assistant.copy(text = text)
+                    mutable.update { current -> current.copy(messages = current.messages.map { if (it.id == assistant.id) assistant.copy(text = text) else it }) }
+                }
+                answer = assistant.copy(text = result, status = "complete")
+            } catch (_: CancellationException) { answer = answer?.copy(status = "cancelled") }
+            catch (e: Exception) { answer = answer?.copy(status = "failed"); error(e.message ?: "对话失败，请重试。") }
+            finally {
+                val finished = answer
+                if (finished != null) withContext(NonCancellable + Dispatchers.IO) {
+                    try { store.save(finished) } catch (_: Exception) { error("回答未能保存，请检查剩余存储空间。") }
+                    mutable.update { state -> state.copy(messages = state.messages.map { if (it.id == finished.id) finished else it }) }
+                }
+                mutable.update { if (it.paper?.id == paper.id) it.copy(sending = false) else it }
+            }
+        }
+    }
+    override fun onCleared() { state.value.pdf?.close(); super.onCleared() }
+}

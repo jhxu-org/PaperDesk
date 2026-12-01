@@ -47,3 +47,13 @@ PaperDesk Library/
 *.dmg
 *.zip
 *.tar.gz
+
+# Android local toolchains, signing credentials, builds and personal app data
+.gradle/
+**/build/
+local.properties
+*.jks
+*.keystore
+*.apk
+*.aab
+.kotlin/
