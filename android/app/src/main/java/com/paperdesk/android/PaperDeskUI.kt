@@ -34,6 +34,8 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -95,7 +97,7 @@ private fun LibraryScreen(model: PaperDeskModel, state: AppState, onImport: () -
             if (state.tasks.isNotEmpty()) BadgedBox(badge = { Badge { Text(state.tasks.count { !it.done }.toString()) } }) {
                 IconButton(onClick = onTasks) { Icon(Icons.Outlined.Downloading, "导入任务") }
             }
-            IconButton(onClick = onSettings) { Icon(Icons.Outlined.Settings, "模型设置") }
+            TextButton(onClick = onSettings, modifier = Modifier.semantics { contentDescription = "模型设置" }) { Text("模型设置") }
         })
     }, floatingActionButton = {
         ExtendedFloatingActionButton(onClick = onImport, icon = { Icon(Icons.Outlined.Add, null) }, text = { Text("导入 PDF") })
@@ -259,7 +261,7 @@ private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () 
     Scaffold(topBar = {
         TopAppBar(title = { Text(paper.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium) }, navigationIcon = { IconButton(onClick = model::closeReader) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回论文库") } }, actions = {
             IconButton(onClick = { search = true }) { Icon(Icons.Outlined.Search, "搜索正文") }
-            IconButton(onClick = onSettings) { Icon(Icons.Outlined.Settings, "模型设置") }
+            TextButton(onClick = onSettings, modifier = Modifier.semantics { contentDescription = "模型设置" }) { Text("模型设置") }
         })
     }) { padding -> BoxWithConstraints(Modifier.padding(padding).fillMaxSize()) {
         val wide = maxWidth >= 840.dp
