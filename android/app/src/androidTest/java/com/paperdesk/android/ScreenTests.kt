@@ -24,6 +24,18 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(AndroidJUnit4::class)
 class ScreenTests {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+    @Test fun cloudEntryShowsSettingsAndOnDemandCatalogWithoutNetworkBeforeLogin() {
+        compose.onNodeWithText("百度网盘").performClick()
+        compose.onNodeWithText("AppKey").assertExists()
+        compose.onNodeWithText("SecretKey").assertExists()
+        compose.onNodeWithText("云端论文").performClick()
+        compose.onNodeWithText("同步本机论文").assertIsNotEnabled()
+        compose.onNodeWithText("刷新云端列表").assertIsNotEnabled()
+        compose.onNodeWithText("搜索云端论文").performTextInput("Synthetic query")
+        compose.onNodeWithText("清空").performClick()
+        compose.onNodeWithText("返回").performClick()
+        compose.onNodeWithText("我的论文库").assertExists()
+    }
     @Test fun createsFolderFromLibraryAndSearchCanBeCleared() {
         val folderName = "QA-${UUID.randomUUID().toString().take(8)}"
         compose.onNodeWithContentDescription("新建文件夹").performClick()

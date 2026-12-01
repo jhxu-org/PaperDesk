@@ -44,8 +44,17 @@ class PaperDeskModel(application: Application) : AndroidViewModel(application) {
     private var search: Job? = null
     private var position: Job? = null
     private val imports = mutableMapOf<String, Job>()
+    val cloud = CloudController(application, viewModelScope, store) { refreshAfterCloud() }
     init { refresh() }
     private fun refresh() { viewModelScope.launch(Dispatchers.IO) { try { mutable.update { it.copy(library = store.library()) } } catch (_: Exception) { error("无法打开本地书库。请勿清除应用数据，先检查存储空间。") } } }
+    private fun refreshAfterCloud() {
+        refresh()
+        viewModelScope.launch(Dispatchers.IO) {
+            val paper = state.value.paper ?: return@launch
+            val notes = store.notes(paper.id)
+            mutable.update { if (it.paper?.id == paper.id) it.copy(notes = notes) else it }
+        }
+    }
     fun error(value: String?) { mutable.update { it.copy(error = value) } }
     fun importPrompt(uris: List<Uri>) { mutable.update { it.copy(pendingUris = uris.filter { uri -> uri.scheme == "content" }.distinct().take(20)) } }
     fun dismissImport() { mutable.update { it.copy(pendingUris = emptyList()) } }
@@ -61,6 +70,7 @@ class PaperDeskModel(application: Application) : AndroidViewModel(application) {
                     val (paper, created) = store.import(uri, folder) { progress, detail -> updateTask(task.id) { it.copy(progress = progress, detail = detail) } }
                     updateTask(task.id) { it.copy(progress = 1f, done = true, detail = if (created) "已导入 · ${paper.pageCount} 页" else "已在书库中，保留原分类") }
                     refresh()
+                    cloud.localChanged()
                 } catch (_: CancellationException) { updateTask(task.id) { it.copy(done = true, detail = "已停止；已入库的文件保留") }; refresh() }
                 catch (e: Exception) { updateTask(task.id) { it.copy(done = true, failed = true, detail = when (e) {
                     is androidx.pdf.PdfPasswordException -> "暂不支持加密 PDF，请先解除文档密码。"
@@ -77,9 +87,9 @@ class PaperDeskModel(application: Application) : AndroidViewModel(application) {
     suspend fun createFolder(name: String, parentId: String?): Folder {
         val folder = store.createFolder(name, parentId)
         val library = withContext(Dispatchers.IO) { store.library() }
-        mutable.update { it.copy(library = library) }; return folder
+        mutable.update { it.copy(library = library) }; cloud.localChanged(); return folder
     }
-    fun move(paper: Paper, folder: String?) { viewModelScope.launch { try { store.move(paper, folder); refresh() } catch (e: Exception) { error(e.message) } } }
+    fun move(paper: Paper, folder: String?) { viewModelScope.launch { try { store.move(paper, folder); refresh(); cloud.localChanged() } catch (e: Exception) { error(e.message) } } }
     fun search(text: String) {
         search?.cancel(); search = viewModelScope.launch(Dispatchers.IO) {
             if (text.isBlank()) mutable.update { it.copy(searchMatches = emptySet()) }
@@ -122,6 +132,7 @@ class PaperDeskModel(application: Application) : AndroidViewModel(application) {
             try {
                 store.save(Note(paperId = paper.id, page = page, quote = selection.joinToString("\n") { it.text }.take(20_000), body = body.trim().take(40_000)))
                 val notes = store.notes(paper.id); mutable.update { if (it.paper?.id == paper.id) it.copy(notes = notes) else it }
+                withContext(Dispatchers.Main) { cloud.localChanged() }
             } catch (_: Exception) { error("笔记保存失败，请检查存储空间。") }
         }
     }

@@ -66,20 +66,23 @@ fun PaperDeskApp(model: PaperDeskModel) {
     val state by model.state.collectAsStateWithLifecycle()
     var settings by remember { mutableStateOf(false) }
     var tasks by remember { mutableStateOf(false) }
+    var cloud by remember { mutableStateOf(false) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> model.importPrompt(uris) }
     BackHandler(state.paper != null) { model.closeReader() }
     Surface(Modifier.fillMaxSize()) {
-        if (state.paper == null) LibraryScreen(model, state, { picker.launch(arrayOf("application/pdf")) }, { settings = true }, { tasks = true })
+        if (state.paper == null) LibraryScreen(model, state, { picker.launch(arrayOf("application/pdf")) }, { settings = true }, { tasks = true }, { cloud = true })
         else key(state.paper!!.id) { ReaderScreen(model, state, { settings = true }) }
     }
     if (settings) SettingsDialog(model, state.settings) { settings = false }
+    if (cloud) CloudScreen(model.cloud, state.library) { cloud = false }
     if (tasks) TasksDialog(model, state.tasks) { tasks = false }
     if (state.pendingUris.isNotEmpty()) DestinationDialog("导入 ${state.pendingUris.size} 份 PDF", "开始导入", state.library.folders, null, model::createFolder, model::dismissImport) { model.import(it); tasks = true }
     if (state.error != null) AlertDialog(onDismissRequest = { model.error(null) }, title = { Text("操作提示") }, text = { Text(state.error!!) }, confirmButton = { TextButton(onClick = { model.error(null) }) { Text("知道了") } })
 }
 
 @Composable
-private fun LibraryScreen(model: PaperDeskModel, state: AppState, onImport: () -> Unit, onSettings: () -> Unit, onTasks: () -> Unit) {
+private fun LibraryScreen(model: PaperDeskModel, state: AppState, onImport: () -> Unit, onSettings: () -> Unit, onTasks: () -> Unit, onCloud: () -> Unit) {
+    val cloud by model.cloud.state.collectAsStateWithLifecycle()
     var query by rememberSaveable { mutableStateOf("") }
     var folder by rememberSaveable { mutableStateOf("*") }
     var newFolder by remember { mutableStateOf(false) }
@@ -104,7 +107,16 @@ private fun LibraryScreen(model: PaperDeskModel, state: AppState, onImport: () -
     }) { padding ->
         Column(Modifier.padding(padding).fillMaxSize().padding(horizontal = 20.dp)) {
             Text("我的论文库", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 14.dp))
-            Text("${state.library.papers.size} 篇论文 · 保存在这台设备", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp, bottom = 22.dp))
+            Row(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("${state.library.papers.size} 篇论文 · 本机书库", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                TextButton(onClick = onCloud) { Text(if (cloud.busy) "正在同步…" else "百度网盘") }
+            }
+            if (cloud.busy || cloud.error != null) Card(onClick = onCloud, modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+                Column(Modifier.padding(12.dp)) {
+                    Text(if (cloud.error != null) "网盘操作未完成，点击查看" else cloud.status, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (cloud.busy) LinearProgressIndicator(progress = { cloud.progress }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+                }
+            }
             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
                 placeholder = { Text("搜索论文标题或正文") }, leadingIcon = { Icon(Icons.Outlined.Search, null) },
                 trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Outlined.Close, "清空搜索") } }, shape = RoundedCornerShape(18.dp))

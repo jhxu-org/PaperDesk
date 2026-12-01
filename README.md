@@ -6,9 +6,9 @@
 
 PaperDesk 将 PDF 阅读器、分层文献库、笔记和 AI 对话放在同一个窗口里。论文默认保存在本机；你可以指定书库存储文件夹，按需接入自己的模型服务，或启用百度网盘手动备份。Chrome 扩展负责把网页上的 PDF 收进书库。
 
-当前源码版本：**macOS 应用 0.11.2 · Chrome 扩展 0.3.2 · Android 0.1.0-preview**。项目仍处于开发预览阶段。
+当前源码版本：**macOS 应用 0.11.2 · Chrome 扩展 0.3.2 · Android 0.2.0-preview**。项目仍处于开发预览阶段。
 
-**新增 Android 独立客户端**：支持手机本地 PDF 导入、多级文件夹、阅读、笔记和自己的模型服务，无需连接 Mac。详见 [Android 安装、使用和构建说明](android/README.md)。下面的功能表及使用说明主要描述 macOS 版；Android 的功能边界、系统要求及数据存储方式请以其专用说明为准。
+**新增 Android 独立客户端**：支持手机本地 PDF 导入、多级文件夹、阅读、笔记和自己的模型服务，无需连接 Mac；可选百度网盘支持本机论文上传和云端 PDF 按需下载。详见 [Android 安装、使用和构建说明](android/README.md)。下面的功能表及使用说明主要描述 macOS 版；Android 的功能边界、系统要求及数据存储方式请以其专用说明为准。
 
 - 系统：**macOS 14 或更新版本**。
 - 架构：支持 Apple Silicon；打包脚本也可生成含 Intel 的 Universal 版本。Intel 已完成交叉编译，尚未在 Intel 实机验证。
