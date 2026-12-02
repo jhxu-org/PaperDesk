@@ -9,13 +9,13 @@ if [[ -z "${ANDROID_HOME:-}" && -d "$HOME/Library/Android/sdk" ]]; then
 fi
 "$project_root/android/gradlew" -p "$project_root/android" "$@" :app:assemblePreview
 mkdir -p "$project_root/dist/Android"
-cp "$project_root/android/app/build/outputs/apk/preview/app-preview.apk" "$project_root/dist/Android/PaperDesk-0.3.0-Android-preview.apk"
+cp "$project_root/android/app/build/outputs/apk/preview/app-preview.apk" "$project_root/dist/Android/PaperDesk-0.3.1-Android-preview.apk"
 python3 - "$project_root/dist/Android" <<'PY'
 import hashlib
 import pathlib
 import sys
 directory = pathlib.Path(sys.argv[1])
-apk = directory / 'PaperDesk-0.3.0-Android-preview.apk'
+apk = directory / 'PaperDesk-0.3.1-Android-preview.apk'
 (directory / 'SHA256SUMS.txt').write_text(hashlib.sha256(apk.read_bytes()).hexdigest() + '  ' + apk.name + '\n')
 print('Android preview APK:', apk)
 PY

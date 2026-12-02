@@ -21,11 +21,11 @@ import java.io.ByteArrayInputStream
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-fun ChatHistory(messages: List<Message>, modifier: Modifier = Modifier, onSource: (Int) -> Unit) {
+fun ChatHistory(messages: List<Message>, modifier: Modifier = Modifier, onSource: (Int) -> Unit, compact: Boolean = false) {
     val context = LocalContext.current; val dark = isSystemInDarkTheme()
     val click = rememberUpdatedState(onSource)
     val allowed = rememberUpdatedState(messages.flatMap { it.sources }.map { it.page }.toSet())
-    val payload = JSONObject().put("dark", dark).put("messages", JSONArray().apply {
+    val payload = JSONObject().put("dark", dark).put("compact", compact).put("messages", JSONArray().apply {
         messages.forEach { message -> put(JSONObject().put("role", message.role).put("text", message.text).put("status", message.status)
             .put("sources", JSONArray().apply { message.sources.distinctBy { it.page }.forEach { put(JSONObject().put("id", it.id).put("page", it.page)) } })) }
     }).toString()

@@ -19,18 +19,22 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.UUID
 
 class PaperDeskApplication : Application() {
     val library by lazy { LibraryStore(this) }
     val vault by lazy { CredentialVault(this) }
 }
 
+data class TranslationResult(val id: String, val sources: List<Source>, val target: TranslationLanguage,
+    val text: String = "", val running: Boolean = true, val error: String? = null)
+
 data class AppState(val library: Library = Library(), val tasks: List<ImportTask> = emptyList(),
     val paper: Paper? = null, val pdf: PdfDocument? = null, val loading: Boolean = false,
     val page: Int = 0, val pages: Map<Int, String> = emptyMap(), val notes: List<Note> = emptyList(),
     val messages: List<Message> = emptyList(), val sending: Boolean = false, val error: String? = null,
     val settings: ModelSettings = ModelSettings(), val pendingUris: List<Uri> = emptyList(),
-    val searchMatches: Set<String> = emptySet())
+    val searchMatches: Set<String> = emptySet(), val translation: TranslationResult? = null)
 
 class PaperDeskModel(application: Application) : AndroidViewModel(application) {
     private val app = application as PaperDeskApplication
@@ -41,6 +45,7 @@ class PaperDeskModel(application: Application) : AndroidViewModel(application) {
     val state = mutable.asStateFlow()
     private var opening: Job? = null
     private var chatting: Job? = null
+    private var chatRequestID: String? = null
     private var search: Job? = null
     private var position: Job? = null
     private val imports = mutableMapOf<String, Job>()
@@ -113,11 +118,11 @@ class PaperDeskModel(application: Application) : AndroidViewModel(application) {
         }
     }
     fun closeReader() {
-        opening?.cancel(); stop(); position?.cancel()
+        opening?.cancel(); stop(); chatRequestID = null; position?.cancel()
         val old = state.value
         if (old.paper != null) viewModelScope.launch(Dispatchers.IO) { store.position(old.paper, old.page); refresh() }
         old.pdf?.close()
-        mutable.update { it.copy(paper = null, pdf = null, pages = emptyMap(), notes = emptyList(), messages = emptyList(), sending = false, loading = false,
+        mutable.update { it.copy(paper = null, pdf = null, pages = emptyMap(), notes = emptyList(), messages = emptyList(), sending = false, loading = false, translation = null,
             library = it.library.copy(papers = it.library.papers.map { paper -> if (paper.id == old.paper?.id) paper.copy(page = old.page) else paper })) }
     }
     fun page(page: Int) {
@@ -145,12 +150,23 @@ class PaperDeskModel(application: Application) : AndroidViewModel(application) {
     fun translate(selection: List<Source>, target: TranslationLanguage) {
         send("翻译为${target.label}", Scope.SELECTION, selection.toList(), target)
     }
+    fun dismissTranslation(stopGeneration: Boolean = true) {
+        if (stopGeneration && state.value.translation?.running == true) stop()
+        mutable.update { it.copy(translation = null) }
+    }
+    fun retryTranslation() {
+        val result = state.value.translation ?: return
+        translate(result.sources, result.target)
+    }
     fun send(question: String, scope: Scope, selection: List<Source>, translationTarget: TranslationLanguage? = null) {
         val before = state.value; val paper = before.paper ?: return; val pdf = before.pdf ?: return
         if (question.isBlank() || before.sending) return
-        mutable.update { it.copy(sending = true) }
+        val requestID = UUID.randomUUID().toString()
+        chatRequestID = requestID
+        mutable.update { it.copy(sending = true, translation = translationTarget?.let { target -> TranslationResult(requestID, selection.toList(), target) }) }
         chatting = viewModelScope.launch {
             var answer: Message? = null
+            var translationError: String? = null
             try {
                 require(question.length <= 12_000) { "问题过长，请控制在 12,000 字以内。" }
                 val key = withContext(Dispatchers.IO) { vault.read(before.settings.baseUrl) }
@@ -176,21 +192,36 @@ class PaperDeskModel(application: Application) : AndroidViewModel(application) {
                 val assistant = Message(paperId = paper.id, role = "assistant", text = "", sources = sources, status = "streaming")
                 answer = assistant
                 withContext(Dispatchers.IO) { store.save(user) }
-                mutable.update { it.copy(messages = it.messages + user + assistant) }
+                mutable.update { if (chatRequestID == requestID) it.copy(messages = it.messages + user + assistant) else it }
                 val result = client.stream(request) { text ->
                     answer = assistant.copy(text = text)
-                    mutable.update { current -> current.copy(messages = current.messages.map { if (it.id == assistant.id) assistant.copy(text = text) else it }) }
+                    mutable.update { current -> if (chatRequestID == requestID) current.copy(
+                        messages = current.messages.map { if (it.id == assistant.id) assistant.copy(text = text) else it },
+                        translation = current.translation?.takeIf { it.id == requestID }?.copy(text = text)
+                    ) else current }
                 }
                 answer = assistant.copy(text = result, status = "complete")
-            } catch (_: CancellationException) { answer = answer?.copy(status = "cancelled") }
-            catch (e: Exception) { answer = answer?.copy(status = "failed"); error(e.message ?: "对话失败，请重试。") }
+            } catch (_: CancellationException) { answer = answer?.copy(status = "cancelled"); translationError = "已停止翻译，可重试。" }
+            catch (e: Exception) {
+                answer = answer?.copy(status = "failed")
+                if (translationTarget != null) {
+                    translationError = e.message ?: "翻译失败，请重试。"
+                    if (chatRequestID == requestID && state.value.translation == null) error(translationError)
+                }
+                else if (chatRequestID == requestID) error(e.message ?: "对话失败，请重试。")
+            }
             finally {
                 val finished = answer
                 if (finished != null) withContext(NonCancellable + Dispatchers.IO) {
-                    try { store.save(finished) } catch (_: Exception) { error("回答未能保存，请检查剩余存储空间。") }
+                    try { store.save(finished) } catch (_: Exception) {
+                        if (translationTarget != null) translationError = "译文未能保存，请复制后检查剩余存储空间。"
+                        else error("回答未能保存，请检查剩余存储空间。")
+                    }
                     mutable.update { state -> state.copy(messages = state.messages.map { if (it.id == finished.id) finished else it }) }
                 }
-                mutable.update { if (it.paper?.id == paper.id) it.copy(sending = false) else it }
+                mutable.update { if (chatRequestID == requestID) it.copy(sending = false,
+                    translation = it.translation?.takeIf { result -> result.id == requestID }?.copy(
+                        text = finished?.text.orEmpty(), running = false, error = translationError)) else it }
             }
         }
     }

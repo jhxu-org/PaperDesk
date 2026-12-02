@@ -319,9 +319,12 @@ private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () 
     } }
     if (note) NoteDialog(selection, { note = false }) { model.addNote(it, selection); note = false }
     translating?.let { original -> TranslationDialog(original, state, onSettings, { translating = null }) { target ->
-        selection = original; chatScope = Scope.SELECTION; tab = 1; translating = null
+        selection = original; chatScope = Scope.SELECTION; translating = null
         model.translate(original, target)
     } }
+    state.translation?.let { result -> TranslationResultDialog(result,
+        dismiss = { model.dismissTranslation() }, stop = model::stop, retry = model::retryTranslation,
+        discuss = { selection = result.sources; chatScope = Scope.SELECTION; model.dismissTranslation(stopGeneration = false); tab = 1 }) }
     if (jump) {
         var value by remember { mutableStateOf((state.page + 1).toString()) }
         AlertDialog(onDismissRequest = { jump = false }, title = { Text("跳转到页码") }, text = { OutlinedTextField(value, { value = it }, label = { Text("1–${paper.pageCount}") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true) },

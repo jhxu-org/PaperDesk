@@ -2,6 +2,7 @@
 window.updateMessages = payload => {
     const nearBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 120;
     document.documentElement.classList.toggle('dark', payload.dark);
+    document.body.classList.toggle('compact', !!payload.compact);
     const container = document.getElementById('messages');
     container.replaceChildren();
     if (!payload.messages.length) {
@@ -14,8 +15,9 @@ window.updateMessages = payload => {
         const body = document.createElement('div'); body.className = 'body';
         if (message.role === 'user') { body.textContent = message.text; body.style.whiteSpace = 'pre-wrap'; }
         else body.innerHTML = PaperDeskMarkup.render(message.text, message.sources);
-        section.append(header, body);
-        if (message.sources.length) {
+        if (!payload.compact) section.append(header);
+        section.append(body);
+        if (!payload.compact && message.sources.length) {
             const sources = document.createElement('div'); sources.className = 'sources';
             for (const source of message.sources) {
                 const link = document.createElement('a'); link.href = 'paperdesk://source/' + source.id;
@@ -23,12 +25,12 @@ window.updateMessages = payload => {
             }
             section.append(sources);
         }
-        if (message.status !== 'complete') {
+        if (!payload.compact && message.status !== 'complete') {
             const status = document.createElement('p'); status.className = 'status';
             status.textContent = {streaming:'正在生成…', cancelled:'已停止生成', failed:'生成中断，可重新提问'}[message.status] || '';
             section.append(status);
         }
         container.append(section);
     }
-    if (nearBottom) window.scrollTo(0, document.body.scrollHeight);
+    if (nearBottom && !payload.compact) window.scrollTo(0, document.body.scrollHeight);
 };

@@ -96,7 +96,11 @@ final class AppModel: ObservableObject {
     @Published var showTranslation = false
     @Published var translationSources: [SourceChunk] = []
     @Published var translationTarget: TranslationLanguage = .chinese
+    @Published var translationResult: ChatMessage?
+    @Published var translationError: String?
+    private var translationWindow: TranslationWindowController?
     private var floatingChat: FloatingChatController?
+    var isTranslating: Bool { isAsking && retryRequest?.translationTarget != nil }
 
     private(set) var repository: DocumentRepository?
     weak var pdfView: PDFView?
@@ -197,7 +201,7 @@ final class AppModel: ObservableObject {
                 try repository.database.save(document)
             }
         } catch { storageError = "无法保存当前阅读进度：\(error.localizedDescription)"; return }
-        progressTask?.cancel(); closeFloatingChat()
+        progressTask?.cancel(); closeFloatingChat(); closeTranslationResult()
         isMovingStorage = true; storageProgress = 0; storageStatus = "正在创建书库副本…"
         storageTask = Task {
             let access = destination.deletingLastPathComponent().startAccessingSecurityScopedResource()
@@ -239,7 +243,7 @@ final class AppModel: ObservableObject {
             let next = try DocumentRepository(root: root)
             // Decode before replacing any active state or preferences.
             _ = try next.database.documents(); _ = try next.database.folders()
-            persistProgress(); closeFloatingChat()
+            persistProgress(); closeFloatingChat(); closeTranslationResult()
             try libraryLocation.use(root)
             try activateLibrary(next, preserveDraft: false)
             storageStatus = "已打开所选书库。之后的导入和笔记保存在此位置。"
@@ -398,8 +402,8 @@ final class AppModel: ObservableObject {
         guard let pdf = PDFDocument(url: repository.url(for: document)), !pdf.isLocked else {
             errorMessage = "找不到这份 PDF，或文档无法打开。"; return
         }
-        closeFloatingChat()
-        showTranslation = false; translationSources = []
+        closeFloatingChat(); closeTranslationResult()
+        showTranslation = false; translationSources = []; translationResult = nil; translationError = nil
         pinnedChatSelection = []
         chatScope = .automatic
         indexTask?.cancel(); chatTask?.cancel(); searchTask?.cancel(); progressTask?.cancel()
@@ -631,6 +635,7 @@ final class AppModel: ObservableObject {
         guard !isMovingStorage, let document = selectedDocument, !isAsking else { return }
         let question = (prompt ?? draftQuestion).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !question.isEmpty else { return }
+        closeTranslationResult()
         chatError = nil; retryRequest = nil; streamingMessage = nil
         let requestedScope = scope ?? chatScope
         if !isConfigured { draftQuestion = question; openSettings(); return }
@@ -693,7 +698,7 @@ final class AppModel: ObservableObject {
         do { _ = try SelectionTranslation.text(sources) }
         catch { errorMessage = error.localizedDescription; return }
         translationSources = sources
-        closeFloatingChat()
+        closeFloatingChat(); closeTranslationResult()
         showTranslation = true
     }
 
@@ -712,8 +717,20 @@ final class AppModel: ObservableObject {
                 content: try SelectionTranslation.transcript(sources: translationSources, target: translationTarget), context: context)
             try repository?.database.save(user)
             messages.append(user); pinnedChatSelection = translationSources; chatScope = .selection
-            showTranslation = false; showFloatingChat(); startAnswer(prepared)
+            translationResult = nil; translationError = nil
+            showTranslation = false
+            if translationWindow == nil { translationWindow = TranslationWindowController(model: self) }
+            translationWindow?.show()
+            startAnswer(prepared)
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    func closeTranslationResult() { translationWindow?.close() }
+    func translationResultDidClose() { if isTranslating { cancelAnswer() } }
+    func discussTranslation() {
+        // Keep an in-flight translation running when moving into the full conversation.
+        translationWindow?.hideForDiscussion()
+        showFloatingChat()
     }
 
     func askAboutCurrentSelection(_ prompt: String) {
@@ -739,6 +756,7 @@ final class AppModel: ObservableObject {
     func showFloatingChat() {
         guard !isMovingStorage else { return }
         guard selectedDocument != nil else { return }
+        translationWindow?.hideForDiscussion()
         if chatScope == .selection && pinnedChatSelection.isEmpty { pinnedChatSelection = currentSelectionSources() }
         inspectorTab = "assistant"
         isChatFloating = true
@@ -762,12 +780,17 @@ final class AppModel: ObservableObject {
         let key: String
         retryRequest = prepared
         do { key = try keyForSettings(baseURL: baseURL) }
-        catch { chatError = error.localizedDescription; return }
+        catch {
+            chatError = error.localizedDescription
+            if prepared.translationTarget != nil { translationError = error.localizedDescription }
+            return
+        }
         let configuration = APIConfiguration(baseURL: baseURL, model: modelName, apiKey: key, streamResponses: streamResponses)
         let requestID = UUID()
         activeRequestID = requestID; chatError = nil; streamingMessage = nil
+        if prepared.translationTarget != nil { translationError = nil; translationResult = nil }
         isAsking = true; inspectorTab = "assistant"
-        if !isChatFloating { showInspector = true }
+        if !isChatFloating && prepared.translationTarget == nil { showInspector = true }
         let answerID = UUID().uuidString
         let includeImages = sendPageImages && prepared.translationTarget == nil
         chatTask = Task { [weak self] in
@@ -798,11 +821,13 @@ final class AppModel: ObservableObject {
                     visuals: ChatVisualBuilder.cited(in: answer, candidates: prepared.visuals))
                 try self.repository?.database.save(message)
                 self.messages.append(message); self.isAsking = false; self.streamingMessage = nil
+                if prepared.translationTarget != nil { self.translationResult = message }
                 self.activeRequestID = nil; self.retryRequest = nil
             } catch {
                 guard let self, self.activeRequestID == requestID, !Task.isCancelled else { return }
                 self.isAsking = false; self.activeRequestID = nil
                 self.chatError = "回答未完成：\(error.localizedDescription)"
+                if prepared.translationTarget != nil { self.translationError = "翻译未完成：\(error.localizedDescription)" }
             }
         }
     }
@@ -811,10 +836,12 @@ final class AppModel: ObservableObject {
         streamingMessage = ChatMessage(id: answerID, documentID: prepared.documentID, role: "assistant", content: text,
             sources: ContextBuilder.citedSources(in: text, candidates: prepared.sources), context: prepared.context,
             visuals: ChatVisualBuilder.cited(in: text, candidates: prepared.visuals))
+        if prepared.translationTarget != nil { translationResult = streamingMessage }
     }
     func retryAnswer() { if let retryRequest, !isAsking { startAnswer(retryRequest) } }
     var canRetryAnswer: Bool { retryRequest != nil && !isAsking }
     func cancelAnswer() {
+        if isTranslating { translationError = "已停止翻译，可重试。" }
         activeRequestID = nil; chatTask?.cancel(); isAsking = false
         chatError = "已停止生成；已显示的内容尚未完成。可重试同一个问题。"
     }
