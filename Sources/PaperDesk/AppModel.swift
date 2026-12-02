@@ -93,6 +93,9 @@ final class AppModel: ObservableObject {
     @Published var sendPageImages = false
     @Published var isChatFloating = false
     @Published var pinnedChatSelection: [SourceChunk] = []
+    @Published var showTranslation = false
+    @Published var translationSources: [SourceChunk] = []
+    @Published var translationTarget: TranslationLanguage = .chinese
     private var floatingChat: FloatingChatController?
 
     private(set) var repository: DocumentRepository?
@@ -141,6 +144,7 @@ final class AppModel: ObservableObject {
         let context: ChatContext
         let visuals: [ChatVisual]
         let documentURL: URL
+        var translationTarget: TranslationLanguage? = nil
     }
 
     init() {
@@ -395,6 +399,7 @@ final class AppModel: ObservableObject {
             errorMessage = "找不到这份 PDF，或文档无法打开。"; return
         }
         closeFloatingChat()
+        showTranslation = false; translationSources = []
         pinnedChatSelection = []
         chatScope = .automatic
         indexTask?.cancel(); chatTask?.cancel(); searchTask?.cancel(); progressTask?.cancel()
@@ -682,6 +687,35 @@ final class AppModel: ObservableObject {
         showFloatingChat()
     }
 
+    func beginTranslation(usePinned: Bool = false) {
+        guard !isAsking, !isMovingStorage else { notify("请先停止当前回答，再翻译选区"); return }
+        let sources = usePinned && !pinnedChatSelection.isEmpty ? pinnedChatSelection : currentSelectionSources()
+        do { _ = try SelectionTranslation.text(sources) }
+        catch { errorMessage = error.localizedDescription; return }
+        translationSources = sources
+        closeFloatingChat()
+        showTranslation = true
+    }
+
+    func translateSelection() {
+        guard !isAsking, !isMovingStorage, isConfigured, let document = selectedDocument,
+              let url = repository?.url(for: document) else { return }
+        do {
+            let original = try SelectionTranslation.text(translationSources)
+            let context = ChatContext(scope: .selection, page: translationSources.first?.page ?? currentPage,
+                                      sourcePages: Array(Set(translationSources.map(\.page))))
+            let question = "翻译为" + translationTarget.rawValue
+            let prepared = PreparedChat(documentID: document.id, title: document.title, question: question,
+                sources: translationSources, selection: original, history: [], context: context, visuals: [], documentURL: url,
+                translationTarget: translationTarget)
+            let user = ChatMessage(documentID: document.id, role: "user",
+                content: try SelectionTranslation.transcript(sources: translationSources, target: translationTarget), context: context)
+            try repository?.database.save(user)
+            messages.append(user); pinnedChatSelection = translationSources; chatScope = .selection
+            showTranslation = false; showFloatingChat(); startAnswer(prepared)
+        } catch { errorMessage = error.localizedDescription }
+    }
+
     func askAboutCurrentSelection(_ prompt: String) {
         // PDF selection actions always target the newly selected text, even after a previous pinned discussion.
         guard !isAsking else { return }
@@ -735,7 +769,7 @@ final class AppModel: ObservableObject {
         isAsking = true; inspectorTab = "assistant"
         if !isChatFloating { showInspector = true }
         let answerID = UUID().uuidString
-        let includeImages = sendPageImages
+        let includeImages = sendPageImages && prepared.translationTarget == nil
         chatTask = Task { [weak self] in
             do {
                 var images: [ChatPageImage] = []
@@ -746,15 +780,21 @@ final class AppModel: ObservableObject {
                     images = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
                     try Task.checkCancellation()
                 }
-                let answer = try await AIClient().reply(configuration: configuration, question: prepared.question,
+                let onUpdate: @Sendable (String) async -> Void = { [weak self] text in
+                    await self?.receiveStream(text, answerID: answerID, requestID: requestID, prepared: prepared)
+                }
+                let answer: String
+                if let target = prepared.translationTarget {
+                    answer = try await AIClient().translate(configuration: configuration, sources: prepared.sources, target: target, onUpdate: onUpdate)
+                } else {
+                    answer = try await AIClient().reply(configuration: configuration, question: prepared.question,
                     title: prepared.title, sources: prepared.sources, selectedText: prepared.selection,
-                    history: prepared.history, context: prepared.context, visuals: prepared.visuals, images: images) { [weak self] text in
-                        await self?.receiveStream(text, answerID: answerID, requestID: requestID, prepared: prepared)
-                    }
+                    history: prepared.history, context: prepared.context, visuals: prepared.visuals, images: images, onUpdate: onUpdate)
+                }
                 try Task.checkCancellation()
                 guard let self, self.activeRequestID == requestID, self.selectedID == prepared.documentID else { return }
                 let message = ChatMessage(id: answerID, documentID: prepared.documentID, role: "assistant", content: answer,
-                    sources: ContextBuilder.citedSources(in: answer, candidates: prepared.sources), context: prepared.context,
+                    sources: prepared.translationTarget == nil ? ContextBuilder.citedSources(in: answer, candidates: prepared.sources) : prepared.sources, context: prepared.context,
                     visuals: ChatVisualBuilder.cited(in: answer, candidates: prepared.visuals))
                 try self.repository?.database.save(message)
                 self.messages.append(message); self.isAsking = false; self.streamingMessage = nil

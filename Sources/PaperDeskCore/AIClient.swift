@@ -45,6 +45,12 @@ public struct AIClient: Sendable {
         return try await complete(configuration: configuration, messages: messages, stream: configuration.streamResponses, onUpdate: onUpdate)
     }
 
+    public func translate(configuration: APIConfiguration, sources: [SourceChunk], target: TranslationLanguage,
+                          onUpdate: @escaping @Sendable (String) async -> Void) async throws -> String {
+        try await complete(configuration: configuration, messages: SelectionTranslation.messages(sources: sources, target: target),
+                           stream: configuration.streamResponses, onUpdate: onUpdate)
+    }
+
     public func answer(configuration: APIConfiguration, question: String, title: String,
                        sources: [SourceChunk], selectedText: String, history: [ChatMessage]) async throws -> String {
         let messages = Self.messages(question: question, title: title, sources: sources,

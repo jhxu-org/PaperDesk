@@ -142,7 +142,10 @@ class PaperDeskModel(application: Application) : AndroidViewModel(application) {
         mutable.update { it.copy(settings = vault.settings()) }
     }
     fun stop() { chatting?.cancel(); chatting = null }
-    fun send(question: String, scope: Scope, selection: List<Source>) {
+    fun translate(selection: List<Source>, target: TranslationLanguage) {
+        send("翻译为${target.label}", Scope.SELECTION, selection.toList(), target)
+    }
+    fun send(question: String, scope: Scope, selection: List<Source>, translationTarget: TranslationLanguage? = null) {
         val before = state.value; val paper = before.paper ?: return; val pdf = before.pdf ?: return
         if (question.isBlank() || before.sending) return
         mutable.update { it.copy(sending = true) }
@@ -151,8 +154,11 @@ class PaperDeskModel(application: Application) : AndroidViewModel(application) {
             try {
                 require(question.length <= 12_000) { "问题过长，请控制在 12,000 字以内。" }
                 val key = withContext(Dispatchers.IO) { vault.read(before.settings.baseUrl) }
-                val sources = ContextBuilder.build(question, scope, before.page, before.pages, selection).toMutableList()
-                val image = if (before.settings.sendImage) {
+                val sources = if (translationTarget != null) {
+                    SelectionTranslation.text(selection) // Reject overlong selections before sending; never silently truncate.
+                    selection.toMutableList()
+                } else ContextBuilder.build(question, scope, before.page, before.pages, selection).toMutableList()
+                val image = if (before.settings.sendImage && translationTarget == null) {
                     val info = pdf.getPageInfo(before.page)
                     val width = 1000; val height = (width.toFloat() * info.height / info.width).toInt().coerceIn(1, 2000)
                     val encoded = pdf.getPageBitmapSource(before.page).use { source ->
@@ -164,8 +170,9 @@ class PaperDeskModel(application: Application) : AndroidViewModel(application) {
                     encoded
                 } else null
                 require(sources.isNotEmpty() || selection.isNotEmpty()) { "此 PDF 没有可提取的正文，或系统不支持文本提取。可在模型设置中启用当前页图片，并选择视觉模型。" }
-                val request = client.request(before.settings, key, question.trim(), sources, before.messages, image)
-                val user = Message(paperId = paper.id, role = "user", text = question.trim())
+                val request = if (translationTarget == null) client.request(before.settings, key, question.trim(), sources, before.messages, image)
+                    else client.translationRequest(before.settings, key, sources, translationTarget)
+                val user = Message(paperId = paper.id, role = "user", text = if (translationTarget == null) question.trim() else SelectionTranslation.transcript(sources, translationTarget))
                 val assistant = Message(paperId = paper.id, role = "assistant", text = "", sources = sources, status = "streaming")
                 answer = assistant
                 withContext(Dispatchers.IO) { store.save(user) }

@@ -41,6 +41,12 @@ class ModelClient(private val client: OkHttpClient = OkHttpClient.Builder()
             .put(JSONObject().put("type", "text").put("text", prompt))
             .put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$image").put("detail", "auto")))
         messages.put(JSONObject().put("role", "user").put("content", content))
+        return buildRequest(settings, secret, messages)
+    }
+    fun translationRequest(settings: ModelSettings, secret: String, sources: List<Source>, target: TranslationLanguage): Request =
+        buildRequest(settings, secret, SelectionTranslation.messages(sources, target))
+
+    private fun buildRequest(settings: ModelSettings, secret: String, messages: JSONArray): Request {
         val payload = JSONObject().put("model", settings.model.trim()).put("stream", true).put("messages", messages)
         require(settings.model.isNotBlank()) { "请先在模型设置中填写模型 ID。" }
         return Request.Builder().url(ModelEndpoint.root(settings.baseUrl) + "/chat/completions")

@@ -175,6 +175,8 @@ struct AssistantPane: View {
                 Button { model.clearChatSelection() } label: { Image(systemName: "xmark") }
                     .help("移除讨论选区").accessibilityLabel("移除讨论选区")
             }.font(.system(size: 10)).foregroundStyle(Palette.accent).buttonStyle(.plain)
+            Button("翻译选区") { model.beginTranslation(usePinned: true) }.disabled(model.isAsking)
+                .buttonStyle(.plain).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.accent)
             if showFullSelection {
                 ScrollView {
                     Text(model.chatSelectionText).font(.system(size: isFloating ? 13 : 11))
@@ -225,7 +227,8 @@ struct AssistantPane: View {
     }
     private func suggestion(_ icon: String, _ title: String, _ detail: String, _ prompt: String, scope: ChatScope) -> some View {
         Button {
-            if scope == .selection && model.chatSelectionText.isEmpty { model.notify("先在 PDF 中选中需要讨论的文字") }
+            if title == "翻译选中内容" { model.beginTranslation(usePinned: true) }
+            else if scope == .selection && model.chatSelectionText.isEmpty { model.notify("先在 PDF 中选中需要讨论的文字") }
             else { model.ask(prompt, scope: scope) }
         } label: {
             HStack(spacing: 12) {

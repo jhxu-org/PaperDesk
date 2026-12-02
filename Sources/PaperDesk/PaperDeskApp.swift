@@ -46,6 +46,8 @@ struct PaperDeskApp: App {
                 Button("在浮窗中讨论选区") { model.discussSelection() }
                     .keyboardShortcut("j", modifiers: [.command, .shift])
                     .disabled(model.selectedText.isEmpty || model.isAsking)
+                Button("翻译选中内容") { model.beginTranslation() }.keyboardShortcut("t", modifiers: [.command, .shift])
+                    .disabled(model.selectedText.isEmpty || model.isAsking)
                 Button("在浮窗中打开对话") { model.showFloatingChat() }.disabled(model.pdfDocument == nil)
                 Divider()
                 Button("保存高亮") { model.highlightSelection() }.keyboardShortcut("h", modifiers: [.command, .shift])
@@ -117,8 +119,9 @@ struct ContentView: View {
             case .failure(let error): model.errorMessage = error.localizedDescription
             }
         }
-        .sheet(isPresented: Binding(get: { model.showSettings && !model.isChatFloating },
+        .sheet(isPresented: Binding(get: { model.showSettings && !model.isChatFloating && !model.showTranslation },
             set: { model.showSettings = $0 })) { SettingsView(model: model) }
+        .sheet(isPresented: $model.showTranslation) { SelectionTranslationView(model: model) }
         .sheet(isPresented: $model.showBrowserExtension) { BrowserExtensionView() }
         .sheet(isPresented: $model.showFolderEditor) { FolderEditorView(model: model) }
         .sheet(isPresented: $model.showStorageSettings) { StorageSettingsView(model: model, imports: model.importQueue, cloud: model.cloud) }
@@ -374,6 +377,7 @@ struct ReaderPane: View {
                 tool("缩小", "minus.magnifyingglass") { model.pdfView?.zoomOut(nil) }
                 tool("放大", "plus.magnifyingglass") { model.pdfView?.zoomIn(nil) }
                 tool("适合窗口", "arrow.up.left.and.arrow.down.right") { model.pdfView?.autoScales = true }
+                tool("翻译选中内容", "character.bubble") { model.beginTranslation() }.disabled(model.selectedText.isEmpty || model.isAsking)
                 tool("保存高亮", "highlighter") { model.highlightSelection() }.disabled(model.selectedText.isEmpty)
                 Spacer(minLength: 2)
                 HStack(spacing: 5) {

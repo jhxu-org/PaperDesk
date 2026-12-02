@@ -242,6 +242,7 @@ private fun SettingsDialog(model: PaperDeskModel, initial: ModelSettings, onDism
 private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () -> Unit) {
     val paper = state.paper!!; val pdfState = rememberPdfViewerState(); val coroutine = rememberCoroutineScope()
     var tab by rememberSaveable { mutableIntStateOf(0) }; var selection by remember { mutableStateOf(emptyList<Source>()) }
+    var translating by remember { mutableStateOf<List<Source>?>(null) }
     var chatScope by rememberSaveable { mutableStateOf(Scope.AUTO) }
     var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     LaunchedEffect(state.messages.lastOrNull { it.role == "user" }?.id) {
@@ -259,7 +260,9 @@ private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () 
     fun captureSelection(): List<Source> {
         val value = pdfState.currentSelection as? TextSelection ?: return emptyList()
         val pages = value.bounds.map { it.pageNum }.distinct().sorted()
-        return pages.mapIndexed { index, page -> Source(page, if (index == 0) value.text.toString() else "（选区跨至此页）") }
+        // Jetpack gives one combined text and per-page bounds. Empty trailing sources retain
+        // navigation pages without injecting artificial words into a multi-page translation.
+        return pages.mapIndexed { index, page -> Source(page, if (index == 0) value.text.toString() else "") }
     }
     LaunchedEffect(pdfState.gestureState) {
         if (pdfState.gestureState == androidx.pdf.compose.PdfViewerState.GESTURE_STATE_INTERACTING) { pinnedPage = null; pendingPage = null }
@@ -291,6 +294,7 @@ private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () 
                         onFirstContentLoad = { coroutine.launch { val target = pendingPage ?: state.page; pdfState.scrollToPage(target); model.page(target); pendingPage = null } },
                         onUrlLinkClicked = { true },
                         appendContextMenuComponents = {
+                            item("translate", "翻译选区", "使用模型翻译选中内容") { translating = captureSelection(); close() }
                             item("ask", "讨论选区", "与模型讨论选中内容") { selection = captureSelection(); chatScope = Scope.SELECTION; tab = 1; close() }
                             item("note", "记笔记", "为选中内容记录笔记") { selection = captureSelection(); note = true; close() }
                         })
@@ -302,7 +306,8 @@ private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () 
                     }
                     if (tab == 2) NotesPane(state.notes, { selection = emptyList(); note = true }, { go(it) }, model::deleteNote) { export.launch("PaperDesk-notes.md") }
                     else ChatPane(state, chatScope, { chatScope = it }, draft, { draft = it }, selection, { selection = emptyList(); chatScope = Scope.AUTO },
-                        { if (state.settings.model.isBlank()) onSettings() else model.send(draft.text, chatScope, selection) }, model::stop, ::go, onSettings)
+                        { if (state.settings.model.isBlank()) onSettings() else model.send(draft.text, chatScope, selection) }, model::stop, ::go, onSettings,
+                        { translating = selection.toList() })
                 }
             }
             if (!wide) NavigationBar {
@@ -313,6 +318,10 @@ private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () 
         }
     } }
     if (note) NoteDialog(selection, { note = false }) { model.addNote(it, selection); note = false }
+    translating?.let { original -> TranslationDialog(original, state, onSettings, { translating = null }) { target ->
+        selection = original; chatScope = Scope.SELECTION; tab = 1; translating = null
+        model.translate(original, target)
+    } }
     if (jump) {
         var value by remember { mutableStateOf((state.page + 1).toString()) }
         AlertDialog(onDismissRequest = { jump = false }, title = { Text("跳转到页码") }, text = { OutlinedTextField(value, { value = it }, label = { Text("1–${paper.pageCount}") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true) },
@@ -323,7 +332,7 @@ private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () 
 
 @Composable
 private fun ChatPane(state: AppState, scope: Scope, onScope: (Scope) -> Unit, draft: TextFieldValue, onDraft: (TextFieldValue) -> Unit,
-    selection: List<Source>, clearSelection: () -> Unit, send: () -> Unit, stop: () -> Unit, source: (Int) -> Unit, settings: () -> Unit) {
+    selection: List<Source>, clearSelection: () -> Unit, send: () -> Unit, stop: () -> Unit, source: (Int) -> Unit, settings: () -> Unit, translate: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().imePadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -336,6 +345,7 @@ private fun ChatPane(state: AppState, scope: Scope, onScope: (Scope) -> Unit, dr
             Modifier.fillMaxWidth().clickable(onClick = settings).padding(horizontal = 24.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (scope == Scope.SELECTION) Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(selection.firstOrNull()?.text.orEmpty(), Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = translate, enabled = !state.sending && selection.any { it.text.isNotBlank() }) { Text("翻译") }
             IconButton(onClick = clearSelection) { Icon(Icons.Outlined.Close, "清除选区") }
         }
         ChatHistory(state.messages, Modifier.weight(1f).fillMaxWidth(), source)
@@ -354,6 +364,28 @@ private fun ChatPane(state: AppState, scope: Scope, onScope: (Scope) -> Unit, dr
             }
         }
     }
+}
+
+@Composable
+internal fun TranslationDialog(original: List<Source>, state: AppState, settings: () -> Unit, dismiss: () -> Unit, translate: (TranslationLanguage) -> Unit) {
+    var target by rememberSaveable { mutableStateOf(TranslationLanguage.CHINESE) }
+    val validation = remember(original) { runCatching { SelectionTranslation.text(original) } }
+    AlertDialog(onDismissRequest = dismiss, title = { Text("翻译选中内容") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TranslationLanguage.entries.forEach { language -> FilterChip(selected = target == language, onClick = { target = language }, label = { Text(language.label) }) }
+            }
+            Text("原文", style = MaterialTheme.typography.titleSmall)
+            androidx.compose.foundation.text.selection.SelectionContainer {
+                Text(original.filter { it.text.isNotBlank() }.joinToString("\n") { it.text }, Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodyMedium)
+            }
+            if (validation.isFailure) Text(validation.exceptionOrNull()?.message.orEmpty(), color = MaterialTheme.colorScheme.error)
+            Text(if (state.settings.model.isBlank()) "请先配置模型，选区会保留。" else "使用 ${state.settings.model} 翻译完整选区，译文保存在当前论文的对话中。", style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = settings) { Text("模型设置") }
+            if (state.sending) Text("请先停止当前回答，再开始翻译。", style = MaterialTheme.typography.bodySmall)
+        }
+    }, confirmButton = { TextButton(onClick = { translate(target) }, enabled = validation.isSuccess && !state.sending && state.settings.model.isNotBlank()) { Text("开始翻译") } },
+        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } })
 }
 
 @Composable

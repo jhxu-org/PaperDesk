@@ -14,7 +14,7 @@ struct PDFReaderView: NSViewRepresentable {
         view.pageBreakMargins = NSEdgeInsets(top: 24, left: 24, bottom: 24, right: 24)
         view.backgroundColor = NSColor(calibratedRed: 0.91, green: 0.92, blue: 0.93, alpha: 1)
         view.onHighlight = { model.highlightSelection() }
-        view.onTranslate = { model.askAboutCurrentSelection("请翻译选中的内容，保留关键术语并标注原文依据。") }
+        view.onTranslate = { model.beginTranslation() }
         view.onExplain = { model.askAboutCurrentSelection("请解释选中内容的含义和关键概念，并标注原文依据。") }
         view.onDiscuss = { model.discussSelection() }
         view.onPDFInteraction = { [weak model] in

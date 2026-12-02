@@ -21,6 +21,8 @@ struct CheckRunner {
             return
         }
         let checks: [(String, () async throws -> Void)] = [
+            ("Translation preserves full selections, isolates instructions and rejects overflow", { try suite.testTranslationKeepsCompleteSelectionAndRejectsOverflow() }),
+            ("Translation uses configured model and production transport", { try await suite.testTranslationUsesConfiguredModelTransport() }),
             ("Storage migration preserves WAL data, nested folders, notes and conversations", { try await suite.testStorageMigrationPreservesWholeLibrary() }),
             ("Storage migration rejects conflicts and cleans up cancellation and corruption", { try await suite.testStorageMigrationFailureAndCancellation() }),
             ("Custom storage survives relaunch and never silently replaces unavailable libraries", { try suite.testStorageLocationPersistenceAndUnavailableDisk() }),
