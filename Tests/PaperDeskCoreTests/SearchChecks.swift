@@ -34,6 +34,17 @@ extension PaperDeskCoreTests {
         try XCTAssertTrue(try ArxivClient.parseFeed(Data(empty.utf8)).articles.isEmpty)
         try XCTAssertFalse(ArxivClient.allowedURL(URL(string: "https://evil.test/file.pdf")!))
         try XCTAssertFalse(ArxivClient.allowedURL(URL(string: "http://arxiv.org/pdf/1706.03762")!))
+        let browserQuery = "robot & 中文 # evidence?"
+        let browser = ArxivClient.browserURL(query: browserQuery)
+        try XCTAssertEqual(browser.host, "arxiv.org")
+        try XCTAssertEqual(URLComponents(url: browser, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "query" }?.value, browserQuery)
+        try XCTAssertEqual(ArxivClient.browserURL(query: "arXiv:1706.03762v2"), article.abstractURL)
+        let reference = try XCTUnwrap(ArxivArticle.reference("https://arxiv.org/pdf/1706.03762v2.pdf?download=1"))
+        try XCTAssertTrue(reference.isReferenceOnly)
+        try XCTAssertEqual(reference.pdfURL, article.pdfURL)
+        try XCTAssertFalse(article.isReferenceOnly)
+        try XCTAssertTrue(ArxivArticle.reference("https://evil.test/pdf/1706.03762") == nil)
+        try XCTAssertTrue(ArxivArticle.reference("not an identifier") == nil)
     }
 
     @MainActor
@@ -102,7 +113,8 @@ extension PaperDeskCoreTests {
         try XCTAssertEqual(ArxivFixtureProtocol.requests.count, 1)
         _ = try await client.search(query: "attention", start: 10)
         try XCTAssertEqual(ArxivFixtureProtocol.requests.count, 2)
-        do { _ = try await client.search(query: "rate_limit"); try XCTFail("Expected rate limit") }
+        let limited = ArxivClient(session: URLSession(configuration: config), minimumInterval: 0)
+        do { _ = try await limited.search(query: "rate_limit"); try XCTFail("Expected rate limit") }
         catch { try XCTAssertTrue(error.localizedDescription.contains("限制")) }
         do { _ = try await client.search(query: "broken"); try XCTFail("Expected invalid feed") }
         catch { try XCTAssertTrue(error.localizedDescription.contains("无法识别")) }
@@ -150,6 +162,53 @@ extension PaperDeskCoreTests {
         catch { try XCTAssertTrue(error is CancellationError || (error as? URLError)?.code == .cancelled) }
         try XCTAssertFalse(FileManager.default.fileExists(atPath: interrupted.path))
     }
+
+    @MainActor
+    func testArxivDeniedRecoveryAndCooldown() async throws {
+        let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [ArxivFixtureProtocol.self]
+        let client = ArxivClient(session: URLSession(configuration: config), minimumInterval: 0)
+        ArxivFixtureProtocol.requests = []
+        let cached = try await client.search(query: "cached")
+        do { _ = try await client.search(query: "denied"); try XCTFail("Expected access denial") }
+        catch let error as ArxivHTTPError {
+            try XCTAssertEqual(error.statusCode, 403)
+            try XCTAssertTrue(error.retryAt!.timeIntervalSinceNow > 50)
+            try XCTAssertTrue(error.localizedDescription.contains("浏览器"))
+            try XCTAssertFalse(error.localizedDescription.contains("PRIVATE-RESPONSE"))
+        }
+        let before = ArxivFixtureProtocol.requests.count
+        do { _ = try await client.search(query: "another query"); try XCTFail("Cooldown ignored") }
+        catch let error as ArxivHTTPError { try XCTAssertEqual(error.statusCode, 403) }
+        let warm = try await client.search(query: "cached")
+        try XCTAssertEqual(warm.articles, cached.articles)
+        try XCTAssertEqual(ArxivFixtureProtocol.requests.count, before) // No retry storm or automatic fallback.
+        let request = try XCTUnwrap(ArxivFixtureProtocol.requests.first)
+        try XCTAssertTrue(request.value(forHTTPHeaderField: "User-Agent")?.contains("github.com/jhxu-org/PaperDesk") == true)
+        try XCTAssertTrue(request.value(forHTTPHeaderField: "Accept")?.contains("application/atom+xml") == true)
+
+        // An API denial must not prevent the user from explicitly downloading a known PDF.
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(path: "fixture.pdf")
+        try makePDF(at: source, pages: ["Known paper without metadata API"])
+        ArxivFixtureProtocol.pdf = try Data(contentsOf: source)
+        try await client.download(try XCTUnwrap(ArxivArticle.reference("1706.03762")), to: root.appending(path: "download.pdf"))
+        try XCTAssertEqual(ArxivFixtureProtocol.requests.count, before + 1)
+
+        for (query, minimum) in [("rate seconds", 110.0), ("rate date", 3500.0), ("rate malformed", 50.0)] {
+            let throttled = ArxivClient(session: URLSession(configuration: config), minimumInterval: 0)
+            do { _ = try await throttled.search(query: query); try XCTFail("Expected throttling") }
+            catch let error as ArxivHTTPError {
+                try XCTAssertEqual(error.statusCode, 429)
+                try XCTAssertTrue(error.retryAt!.timeIntervalSinceNow > minimum)
+            }
+            let count = ArxivFixtureProtocol.requests.count
+            do { _ = try await throttled.search(query: "changed query"); try XCTFail("Cooldown ignored") }
+            catch let error as ArxivHTTPError { try XCTAssertEqual(error.statusCode, 429) }
+            try XCTAssertEqual(ArxivFixtureProtocol.requests.count, count)
+        }
+    }
 }
 
 let arxivFixture = """
@@ -181,6 +240,14 @@ final class ArxivFixtureProtocol: URLProtocol {
         } else {
             let text = url.absoluteString.removingPercentEncoding ?? ""
             if text.contains("rate") { status = 429 }
+            if text.contains("seconds") { headers["Retry-After"] = "120" }
+            if text.contains("malformed") { headers["Retry-After"] = "invalid" }
+            if text.contains("date") {
+                let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.timeZone = TimeZone(secondsFromGMT: 0); formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+                headers["Retry-After"] = formatter.string(from: Date().addingTimeInterval(3600))
+            }
+            if text.contains("denied") { status = 403; data = Data("PRIVATE-RESPONSE".utf8) }
             if text.contains("broken") { data = Data("<html>error</html>".utf8) }
         }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!

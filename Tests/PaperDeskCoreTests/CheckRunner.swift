@@ -21,6 +21,8 @@ struct CheckRunner {
             return
         }
         let checks: [(String, () async throws -> Void)] = [
+            ("arXiv 403/429 recovery, Retry-After, cached searches and explicit PDF downloads", { try await suite.testArxivDeniedRecoveryAndCooldown() }),
+            ("Direct arXiv import preserves folders, PDF titles and deduplication without search metadata", { try await suite.testDirectArxivImportWithoutSearchMetadata() }),
             ("Translation preserves full selections, isolates instructions and rejects overflow", { try suite.testTranslationKeepsCompleteSelectionAndRejectsOverflow() }),
             ("Translation uses configured model and production transport", { try await suite.testTranslationUsesConfiguredModelTransport() }),
             ("Storage migration preserves WAL data, nested folders, notes and conversations", { try await suite.testStorageMigrationPreservesWholeLibrary() }),

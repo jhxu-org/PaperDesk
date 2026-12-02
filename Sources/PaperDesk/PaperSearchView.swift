@@ -14,9 +14,10 @@ final class PaperSearchModel: ObservableObject {
     @Published var searchingRemote = false
     @Published var remoteAttempted = false
     @Published var remoteError: String?
+    @Published var remoteRetryAt: Date?
     @Published var importError: String?
     private let index = LibrarySearchIndex()
-    private let arxiv = ArxivClient()
+    private let arxiv = ArxivClient.shared
     private var remoteTask: Task<Void, Never>?
     private var localGeneration = UUID()
     private var remoteGeneration = UUID()
@@ -39,7 +40,7 @@ final class PaperSearchModel: ObservableObject {
     }
     func queryChanged() {
         remoteTask?.cancel(); remoteGeneration = UUID()
-        searchingRemote = false; remoteAttempted = false; remoteError = nil
+        searchingRemote = false; remoteAttempted = false; remoteError = nil; remoteRetryAt = nil
         articles = []; remoteTotal = 0; nextStart = 0; remoteQuery = ""
     }
     func searchArxiv(query: String, more: Bool = false) {
@@ -49,7 +50,7 @@ final class PaperSearchModel: ObservableObject {
         let generation = UUID(); remoteGeneration = generation
         let start = more && query == remoteQuery ? nextStart : 0
         if start == 0 { articles = []; remoteTotal = 0; nextStart = 0 }
-        remoteQuery = query; searchingRemote = true; remoteAttempted = true; remoteError = nil
+        remoteQuery = query; searchingRemote = true; remoteAttempted = true; remoteError = nil; remoteRetryAt = nil
         remoteTask = Task {
             do {
                 let page = try await arxiv.search(query: query, start: start)
@@ -62,6 +63,7 @@ final class PaperSearchModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled, remoteGeneration == generation else { return }
                 searchingRemote = false; remoteError = Self.describe(error)
+                remoteRetryAt = (error as? ArxivHTTPError)?.retryAt
             }
         }
     }
@@ -122,7 +124,14 @@ struct PaperSearchView: View {
                 }.buttonStyle(.borderedProminent).disabled(query.isEmpty || search.searchingRemote)
             }.padding(12).background(Palette.subtle, in: RoundedRectangle(cornerRadius: 10)).padding(.horizontal, 24)
             HStack(spacing: 10) {
-                Text("点击“导入 PDF”后选择保存文件夹").foregroundStyle(.secondary)
+                if let reference = ArxivArticle.reference(query) {
+                    Button("按编号直接导入") {
+                        if ArxivIdentifier.existing(reference, in: model.documents) != nil {
+                            search.importArticle(reference, folderID: nil, model: model)
+                        } else { pendingImport = reference }
+                    }
+                    Text("无需等待搜索结果，下一步选择文件夹").foregroundStyle(.secondary)
+                } else { Text("点击“导入 PDF”后选择保存文件夹").foregroundStyle(.secondary) }
                 Spacer()
                 Text("本地搜索覆盖所有文件夹").foregroundStyle(.secondary)
             }.font(.system(size: 11)).padding(.horizontal, 24).padding(.vertical, 14)
@@ -155,10 +164,24 @@ struct PaperSearchView: View {
                         if search.remoteAttempted && search.remoteError == nil { Text("\(search.remoteTotal) 篇").foregroundStyle(.secondary) }
                         if search.searchingRemote { ProgressView().controlSize(.small); Text("正在搜索…").font(.caption).foregroundStyle(.secondary) }
                         Spacer()
-                        Link("arXiv.org", destination: URL(string: "https://arxiv.org")!).font(.caption)
+                        Link("浏览器搜索", destination: ArxivClient.browserURL(query: query)).font(.caption)
                     }
                     if let error = search.remoteError {
-                        HStack { Text(error).foregroundStyle(.red); Spacer(); Button("重试搜索") { search.searchArxiv(query: query, more: !search.articles.isEmpty) } }
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                            HStack {
+                                Link("在浏览器中继续搜索", destination: ArxivClient.browserURL(query: query))
+                                    .buttonStyle(.borderedProminent)
+                                TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                                    let remaining = max(0, (search.remoteRetryAt ?? .distantPast).timeIntervalSince(timeline.date))
+                                    Button(remaining > 3600 ? "稍后重试" : remaining > 0 ? "\(Int(ceil(remaining))) 秒后重试" : "重试搜索") {
+                                        search.searchArxiv(query: query, more: !search.articles.isEmpty)
+                                    }.disabled(remaining > 0 || search.searchingRemote)
+                                }
+                            }
+                            Text("在网页找到论文后，可复制 arXiv 链接或编号到上方直接导入，也可以用 Chrome 插件导入已打开的 PDF。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     } else if !search.remoteAttempted {
                         Text("输入英文关键词、作者或论文标题，然后点击“搜索 arXiv”。也支持粘贴论文链接或编号。")
                             .font(.system(size: 12)).foregroundStyle(.secondary)
@@ -250,6 +273,10 @@ private struct PaperImportDestinationView: View {
         VStack(alignment: .leading, spacing: 18) {
             Label("选择保存文件夹", systemImage: "folder.badge.plus").font(.title3.weight(.semibold))
             Text(article.title).font(.system(size: 14, weight: .medium)).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+            if article.isReferenceOnly {
+                Text("直接下载这篇论文的 PDF；优先使用文件内的标题，没有标题时按 arXiv 编号保存。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             HStack(spacing: 12) {
                 Picker("保存到", selection: $folder) {
                     Text("未分类").tag("")

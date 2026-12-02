@@ -35,6 +35,7 @@ struct PreparedPaperImport: Sendable {
     let file: URL
     let fingerprint: String
     let pageCount: Int
+    let embeddedTitle: String?
     static func prepare(source: URL, staged: URL) throws -> PreparedPaperImport {
         try Task.checkCancellation()
         let data = try Data(contentsOf: source, options: .mappedIfSafe)
@@ -44,7 +45,10 @@ struct PreparedPaperImport: Sendable {
         let fingerprint = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         try Task.checkCancellation()
         try data.write(to: staged, options: .atomic)
-        return PreparedPaperImport(file: staged, fingerprint: fingerprint, pageCount: pdf.pageCount)
+        let title = (pdf.documentAttributes?[PDFDocumentAttribute.titleAttribute] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return PreparedPaperImport(file: staged, fingerprint: fingerprint, pageCount: pdf.pageCount,
+            embeddedTitle: title.flatMap { $0.isEmpty ? nil : String($0.prefix(400)) })
     }
 }
 
@@ -61,7 +65,8 @@ extension DocumentRepository {
             throw PaperDeskError.message("目标文件夹已删除。请在搜索结果中重新选择文件夹后导入。")
         }
         let id = UUID().uuidString
-        var document = LibraryDocument(id: id, title: article.title, filename: id + ".pdf", fingerprint: prepared.fingerprint,
+        let title = article.isReferenceOnly ? (prepared.embeddedTitle ?? article.title) : article.title
+        var document = LibraryDocument(id: id, title: title, filename: id + ".pdf", fingerprint: prepared.fingerprint,
             pageCount: prepared.pageCount, sourceURL: article.abstractURL.absoluteString, folderID: folderID)
         document.arxiv = article
         let destination = url(for: document)
@@ -82,7 +87,7 @@ public final class PaperImportQueue: ObservableObject {
     private var runner: Task<Void, Never>?
     private var runningID: UUID?
     public var onImported: ((LibraryDocument) -> Void)?
-    public init(downloader: any PaperDownloading = ArxivClient()) { self.downloader = downloader }
+    public init(downloader: any PaperDownloading = ArxivClient.shared) { self.downloader = downloader }
     public func configure(repository: DocumentRepository) { self.repository = repository }
     public var activeCount: Int { jobs.filter { $0.state.isActive }.count }
     public var failedCount: Int { jobs.filter { $0.state == .failed }.count }

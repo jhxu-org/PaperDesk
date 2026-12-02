@@ -1,7 +1,36 @@
 import Foundation
+import PDFKit
 import PaperDeskCore
 
 extension PaperDeskCoreTests {
+    @MainActor
+    func testDirectArxivImportWithoutSearchMetadata() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repository = try DocumentRepository(root: root)
+        let folder = LibraryFolder(name: "Direct imports"); try repository.database.save(folder)
+        let article = try XCTUnwrap(ArxivArticle.reference("https://arxiv.org/abs/2101.00009"))
+        let source = root.appending(path: "source.pdf")
+        try makePDF(at: source, pages: ["Synthetic direct import"])
+        let pdf = try XCTUnwrap(PDFDocument(url: source))
+        pdf.documentAttributes = [PDFDocumentAttribute.titleAttribute: "A title embedded in the PDF"]
+        try XCTAssertTrue(pdf.write(to: source))
+        let downloader = ControlledPaperDownload(data: [article.id: try Data(contentsOf: source)])
+        await downloader.release(article.id)
+        let queue = PaperImportQueue(downloader: downloader); queue.configure(repository: repository)
+        _ = try queue.enqueue(article, folderID: folder.id)
+        try await waitForQueue { queue.activeCount == 0 }
+        try XCTAssertEqual(queue.jobs.first?.state, .completed)
+        let document = try XCTUnwrap(repository.database.documents().first)
+        try XCTAssertEqual(document.title, "A title embedded in the PDF")
+        try XCTAssertEqual(document.folderID, folder.id)
+        try XCTAssertEqual(document.arxiv?.id, article.id)
+        try XCTAssertEqual(document.sourceURL, article.abstractURL.absoluteString)
+        _ = try queue.enqueue(try XCTUnwrap(ArxivArticle.reference("2101.00009v2")), folderID: nil)
+        try XCTAssertEqual(queue.jobs.last?.state, .completed)
+        try XCTAssertEqual(try repository.database.documents().count, 1)
+        try XCTAssertEqual(try repository.database.documents().first?.folderID, folder.id)
+    }
     @MainActor
     func testBackgroundQueueProgressAndDestinations() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
