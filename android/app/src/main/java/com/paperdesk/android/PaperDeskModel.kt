@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.UUID
 
 class PaperDeskApplication : Application() {
@@ -34,7 +35,7 @@ data class AppState(val library: Library = Library(), val tasks: List<ImportTask
     val page: Int = 0, val pages: Map<Int, String> = emptyMap(), val notes: List<Note> = emptyList(),
     val messages: List<Message> = emptyList(), val sending: Boolean = false, val error: String? = null,
     val settings: ModelSettings = ModelSettings(), val pendingUris: List<Uri> = emptyList(),
-    val searchMatches: Set<String> = emptySet(), val translation: TranslationResult? = null)
+    val searchMatches: Set<String> = emptySet(), val translation: TranslationResult? = null, val pendingArxiv: ArxivArticle? = null)
 
 class PaperDeskModel(application: Application) : AndroidViewModel(application) {
     private val app = application as PaperDeskApplication
@@ -49,6 +50,10 @@ class PaperDeskModel(application: Application) : AndroidViewModel(application) {
     private var search: Job? = null
     private var position: Job? = null
     private val imports = mutableMapOf<String, Job>()
+    val arxiv = ArxivSearchController(viewModelScope)
+    private val downloadDirectory = File(application.cacheDir, "arxiv-downloads").apply {
+        mkdirs(); listFiles()?.filter { it.name.startsWith("download-") && it.extension == "tmp" }?.forEach { it.delete() }
+    }
     val cloud = CloudController(application, viewModelScope, store) { refreshAfterCloud() }
     init { refresh() }
     private fun refresh() { viewModelScope.launch(Dispatchers.IO) { try { mutable.update { it.copy(library = store.library()) } } catch (_: Exception) { error("无法打开本地书库。请勿清除应用数据，先检查存储空间。") } } }
@@ -63,6 +68,48 @@ class PaperDeskModel(application: Application) : AndroidViewModel(application) {
     fun error(value: String?) { mutable.update { it.copy(error = value) } }
     fun importPrompt(uris: List<Uri>) { mutable.update { it.copy(pendingUris = uris.filter { uri -> uri.scheme == "content" }.distinct().take(20)) } }
     fun dismissImport() { mutable.update { it.copy(pendingUris = emptyList()) } }
+    fun arxivImportPrompt(article: ArxivArticle?) { mutable.update { it.copy(pendingArxiv = article) } }
+    fun importArxiv(folder: String?) {
+        val article = state.value.pendingArxiv ?: return
+        arxivImportPrompt(null)
+        enqueueArxiv(ImportTask(title = article.title, article = article, folderId = folder))
+    }
+    private fun enqueueArxiv(task: ImportTask) {
+        val article = task.article ?: return
+        if (state.value.tasks.any { !it.done && it.article?.let { a -> ArxivIdentifier.base(a.id) == ArxivIdentifier.base(article.id) } == true }) return
+        if (state.value.tasks.count { !it.done } >= 20) { error("已有 20 项导入任务，请等待部分任务完成。"); return }
+        val queued = task.copy(progress = 0f, detail = "等待下载", done = false, failed = false, paperId = null)
+        mutable.update { it.copy(tasks = (it.tasks.filterNot { old -> old.id == task.id } + queued).takeLast(100)) }
+        imports[task.id] = viewModelScope.launch {
+            var temp: File? = null
+            try {
+                val existing = withContext(Dispatchers.IO) { store.library().papers.find { it.arxivId != null && ArxivIdentifier.base(it.arxivId) == ArxivIdentifier.base(article.id) } }
+                if (existing != null) {
+                    updateTask(task.id) { it.copy(progress = 1f, done = true, detail = "已在书库中，保留原分类", paperId = existing.id) }
+                    return@launch
+                }
+                temp = withContext(Dispatchers.IO) { File.createTempFile("download-", ".tmp", downloadDirectory) }
+                arxiv.client.download(article, temp) { received, total ->
+                    val mb = String.format(java.util.Locale.ROOT, "%.1f", received / 1048576.0)
+                    updateTask(task.id) { it.copy(progress = if (total != null) .7f * received / total else 0f,
+                        detail = "已下载 $mb MB" + (total?.let { size -> " / " + String.format(java.util.Locale.ROOT, "%.1f", size / 1048576.0) + " MB" } ?: "")) }
+                }
+                val (paper, created) = store.importArxiv(temp, article, task.folderId) { value, detail ->
+                    updateTask(task.id) { it.copy(progress = .7f + .3f * value, detail = detail) }
+                }
+                updateTask(task.id) { it.copy(progress = 1f, done = true, detail = if (created) "已导入 · ${paper.pageCount} 页" else "已在书库中，保留原分类", paperId = paper.id) }
+                refresh(); cloud.localChanged()
+            } catch (_: CancellationException) {
+                updateTask(task.id) { it.copy(done = true, detail = "已取消；已入库的论文保留") }; refresh()
+            } catch (e: Exception) {
+                updateTask(task.id) { it.copy(done = true, failed = true, detail = when (e) {
+                    is ArxivFailure, is IllegalArgumentException, is IllegalStateException -> e.message ?: "导入失败，请重试。"
+                    else -> "无法导入 PDF，请检查网络、文档格式和剩余存储空间。"
+                }) }
+            } finally { temp?.delete(); imports.remove(task.id) }
+        }
+    }
+    fun retryImport(id: String) { state.value.tasks.find { it.id == id && it.done && it.article != null }?.let(::enqueueArxiv) }
     fun import(folder: String?) {
         val uris = state.value.pendingUris; dismissImport()
         for (uri in uris) {

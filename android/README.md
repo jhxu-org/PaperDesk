@@ -2,14 +2,14 @@
 
 一个独立运行的论文阅读客户端。无需 Mac、账号或自建后端，PDF、目录、笔记与对话保存在手机本地；模型使用你自行配置的 HTTPS Chat Completions 服务。
 
-当前版本 **0.3.1-preview**，采用 Kotlin、Jetpack Compose、SQLite 和官方 Jetpack PDF。与 macOS 版共用品牌图标及离线 Markdown／KaTeX 渲染资源，本地书库各自独立，可通过可选的百度网盘功能交换论文和笔记。
+当前版本 **0.4.0-preview**，采用 Kotlin、Jetpack Compose、SQLite 和官方 Jetpack PDF。与 macOS 版共用品牌图标及离线 Markdown／KaTeX 渲染资源，本地书库各自独立，可通过可选的百度网盘功能交换论文和笔记。
 
 ## 系统与功能
 
 - **Android 9（API 28）或更新版本**可以安装、导入和阅读 PDF。
 - **文本提取与长按选区需要 Android 15+，或 Android 12+ 且设备已安装 SDK Extension 13+**。不满足时仍可阅读、记笔记，并按需向视觉模型发送当前页图片。扫描件不提供 OCR。
 - 手机使用「阅读／讨论／笔记」切换；可用宽度达到 840 dp 时，显示阅读与讨论双栏。
-- 支持系统文件选择器多选 PDF、从其他 App 分享 PDF、`content://` PDF 的「打开方式」。浏览器中的 PDF 需先下载或通过系统分享文件；第一版不直接抓取网页 URL。
+- 支持系统文件选择器多选 PDF、从其他 App 分享 PDF、`content://` PDF 的「打开方式」。arXiv 论文可在线搜索、按链接或编号直接下载；其他网站中的 PDF 需先下载或通过系统分享文件，不抓取任意网页 URL。
 - 导入时选择文件夹，可现场创建顶层或子文件夹；SHA-256 去重，重复导入保留已有分类。父目录显示后代目录中的论文。
 - 支持按标题和已提取正文搜索、清空搜索、移动论文、连续滚动阅读、双指缩放、跳页、正文搜索、恢复阅读位置。
 - 支持页码笔记、选区摘录、Markdown 笔记导出。
@@ -18,10 +18,10 @@
 
 ## 安装与首次使用
 
-开发者可用下方脚本生成 `dist/Android/PaperDesk-0.3.1-Android-preview.apk`。将 APK 传到手机，允许用于打开该文件的文件管理器安装应用，安装后打开 PaperDesk。通过 USB 调试安装也可以运行：
+开发者可用下方脚本生成 `dist/Android/PaperDesk-0.4.0-Android-preview.apk`。将 APK 传到手机，允许用于打开该文件的文件管理器安装应用，安装后打开 PaperDesk。通过 USB 调试安装也可以运行：
 
 ```bash
-adb install -r dist/Android/PaperDesk-0.3.1-Android-preview.apk
+adb install -r dist/Android/PaperDesk-0.4.0-Android-preview.apk
 ```
 
 预览包**禁止调试，但使用本机 Android 开发签名**，用于体验和测试，并非应用商店正式发行包。不同电脑生成的开发签名通常不同，可能无法相互覆盖安装；正式发行应设置并妥善保管独立签名密钥。不要为了升级而直接卸载仍有笔记的应用。
@@ -31,6 +31,20 @@ adb install -r dist/Android/PaperDesk-0.3.1-Android-preview.apk
 3. 开始导入后可关闭任务窗口继续使用；顶部任务按钮可再次查看进度或取消。
 4. 打开论文阅读。长按文字可以选择「讨论选区」或「记笔记」；也可直接切到讨论或笔记。
 5. 首次提问前，进入右上角「模型设置」，填写基础地址、模型 ID 和自己的 API Key。
+
+## arXiv 在线搜索与下载
+
+1. 在「我的论文库」的本地搜索框下，点击「arXiv 在线搜索」。本地搜索词会带入；输入标题、作者、英文关键词或 arXiv 编号，点击「搜索 arXiv」或键盘搜索键。输入文字本身不会发起联网请求。
+2. 搜索结果展示论文标题、作者、日期、分类和摘要；摘要可展开，支持分页「加载更多」和打开官方论文网页。
+3. 点击「下载并导入」，选择文件夹。需要时直接新建顶层或子文件夹，再点击「后台下载」。下载后会校验 PDF、建立正文索引并保存到手机，之后可以离线阅读和讨论。
+4. 右上角「任务 N」显示当前进行中的导入数量。点击可查看下载体积、入库进度、取消或重试；关闭搜索和任务窗口可继续使用应用，书库顶部也有任务入口。
+5. 也可直接粘贴 `https://arxiv.org/abs/2512.05964`、PDF 链接、`2512.05964` 或旧式编号，点击「按编号直接下载」卡片中的「下载并导入」。这条路径不依赖搜索接口，按编号命名，不会编造作者和摘要。
+
+已保存的同一 arXiv 编号（忽略版本号）显示「打开论文」，不会重复下载或覆盖已有分类与笔记；其他重复 PDF 仍按 SHA-256 去重。正在下载的条目显示「查看进度」，避免重复排队。论文来源和 arXiv 元数据随可选的百度网盘书库同步，下载入库后沿用本机论文自动上传的规则。
+
+若 arXiv 返回 HTTP 403／429，页面会显示原因和等待时间；可点击「浏览器搜索」，在官方网页找到论文后把链接／编号粘贴回应用直接下载。此入口不能保证绕过远端不可用；PDF 地址也不可访问时需等待服务恢复或检查网络。遵守 [arXiv API 使用限制](https://info.arxiv.org/help/api/tou.html)：搜索与下载共享单连接队列，请求之间至少间隔 3 秒，缓存搜索结果 5 分钟；403／429／503 默认等待 60 秒，服务端有效的 `Retry-After` 优先，不会自动反复重试。
+
+只连接经过校验的 arXiv HTTPS 地址，逐次校验跳转，无 Cookie、模型密钥或百度凭据。搜索仅发送提交的关键词，下载仅请求所选论文。单份 PDF 上限 100 MB／2,000 页，最多同时保留 20 项进行中的 arXiv 导入任务。任务在应用进程内运行，**不是系统持久下载服务**；系统结束进程后，需要重新发起未完成的下载，已入库论文保留，临时文件在下次启动清理。不支持断点续传。
 
 ## 百度网盘：手机上传、云端按需下载
 
@@ -82,11 +96,13 @@ adb install -r dist/Android/PaperDesk-0.3.1-Android-preview.apk
 - 云端 PDF 和笔记没有额外端到端加密，百度账号的访问权限也会影响文件安全。
 - **卸载或清除应用数据会删除本机书库、笔记、对话和密钥。** 请保留原始 PDF，重要笔记及时导出。手机书库与 Mac 书库不同，不能直接用桌面 SQLite 文件替换。
 
-## 第一版范围
+## 当前范围与限制
 
-尚未提供自定义书库存储目录、arXiv 搜索、论文／文件夹删除重命名、目录书签、OCR、PDF 高亮写回或带批注 PDF 导出。手机同步不会直接修改 Mac 本地书库，需要 Mac 恢复云端版本。
+尚未提供自定义书库存储目录、论文／文件夹删除重命名、目录书签、OCR、PDF 高亮写回或带批注 PDF 导出。手机同步不会直接修改 Mac 本地书库，需要 Mac 恢复云端版本。
 
-导入任务由当前应用进程执行，可在应用内继续使用；不是系统持久下载服务。进程被结束后未完成任务需重新选择文件，已经完成入库的论文保留。每次最多选择 20 份 PDF。正文索引限制为每页 40,000 字符、每份文档总计 8,000,000 字符；达到上限后仍可阅读其余页面。单轮检索至多 7 页、每段 4,000 字符、共 18,000 字符，并附带最近 6 条成功历史消息的有限片段。
+导入任务由当前应用进程执行，可在应用内继续使用；不是系统持久下载服务。进程被结束后未完成任务需重新选择文件或重新发起 arXiv 下载，已经完成入库的论文保留。每次最多选择 20 份 PDF。正文索引限制为每页 40,000 字符、每份文档总计 8,000,000 字符；达到上限后仍可阅读其余页面。单轮检索至多 7 页、每段 4,000 字符、共 18,000 字符，并附带最近 6 条成功历史消息的有限片段。
+
+0.4.0 的 arXiv 搜索、官方 PDF 下载与入库已在 Android 17 模拟器联网验证；请求结果仍受 arXiv 服务与用户网络影响。
 
 官方 PDF 库当前采用 `1.0.0-beta01`，Compose PDF API 仍为实验性。兼容性以实际设备验证为准；本次开发使用 Android 17（API 37）模拟器，0.2.0 已在连接的 Android 17 实体手机覆盖安装并启动；旧系统仍需验证。百度协议使用模拟服务检查，真实账号授权和传输需要用户在手机登录后验证。
 
@@ -102,6 +118,8 @@ cd android
 ./gradlew :app:testDebugUnitTest :app:lintDebug
 # 先启动模拟器或连接已授权 USB 调试的测试手机
 ./gradlew :app:connectedDebugAndroidTest
+# 可选：同时检查真实 arXiv 搜索、下载和隔离测试书库入库（会联网下载一篇公开论文）
+./gradlew -Pandroid.testInstrumentationRunnerArguments.liveArxiv=true :app:connectedDebugAndroidTest
 ```
 
 网络无法访问 Google Maven 或 Maven Central 时，可显式传入 `-PuseMirror=true`，启用阿里云镜像，官方仓库仍作为后备。镜像可访问性取决于本地网络，默认不启用。
@@ -112,7 +130,7 @@ bash scripts/build-android.sh -PuseMirror=true
 
 `debug` 变体供自动化测试，包含仅允许访问 `cache/qa/` 的非导出测试 FileProvider；`preview`／`release` 不包含此测试组件。`preview` 使用开发签名、关闭调试；`release` 默认未配置签名，需要发行者在本地配置。`local.properties`、Gradle 缓存、APK、签名文件和应用数据均不进入 Git。
 
-源码入口：`MainActivity.kt`、`PaperDeskUI.kt`、`PaperDeskModel.kt`；存储为 `LibraryStore.kt`；模型网络和密钥分别为 `ModelClient.kt`、`CredentialVault.kt`；网盘入口为 `CloudScreen.kt`，协议为 `BaiduClient.kt`，跨端索引与传输为 `CloudArchive.kt`／`CloudTransfer.kt`。自动检查覆盖目录层级、检索范围和预算、导入上限、模型流式协议／重定向／取消／错误脱敏，以及模拟器中的 PDF 入库、正文索引、去重和持久化。
+源码入口：`MainActivity.kt`、`PaperDeskUI.kt`、`PaperDeskModel.kt`；存储为 `LibraryStore.kt`；模型网络和密钥分别为 `ModelClient.kt`、`CredentialVault.kt`；arXiv 协议、搜索状态和界面分别为 `ArxivClient.kt`、`ArxivSearchController.kt`、`ArxivSearchScreen.kt`；网盘入口为 `CloudScreen.kt`，协议为 `BaiduClient.kt`，跨端索引与传输为 `CloudArchive.kt`／`CloudTransfer.kt`。自动检查覆盖目录层级、检索范围和预算、导入上限、模型流式协议／重定向／取消／错误脱敏，以及模拟器中的 PDF 入库、正文索引、去重和持久化。
 
 ## 第三方资源
 

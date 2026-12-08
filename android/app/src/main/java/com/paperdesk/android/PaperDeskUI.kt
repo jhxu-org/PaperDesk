@@ -67,21 +67,30 @@ fun PaperDeskApp(model: PaperDeskModel) {
     var settings by remember { mutableStateOf(false) }
     var tasks by remember { mutableStateOf(false) }
     var cloud by remember { mutableStateOf(false) }
+    var arxiv by rememberSaveable { mutableStateOf(false) }
+    val arxivState by model.arxiv.state.collectAsStateWithLifecycle()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> model.importPrompt(uris) }
     BackHandler(state.paper != null) { model.closeReader() }
     Surface(Modifier.fillMaxSize()) {
-        if (state.paper == null) LibraryScreen(model, state, { picker.launch(arrayOf("application/pdf")) }, { settings = true }, { tasks = true }, { cloud = true })
+        if (state.paper == null) LibraryScreen(model, state, { picker.launch(arrayOf("application/pdf")) }, { settings = true }, { tasks = true }, { cloud = true }) { query ->
+            if (query.isNotBlank()) model.arxiv.edit(query)
+            arxiv = true
+        }
         else key(state.paper!!.id) { ReaderScreen(model, state, { settings = true }) }
     }
     if (settings) SettingsDialog(model, state.settings) { settings = false }
     if (cloud) CloudScreen(model.cloud, state.library) { cloud = false }
+    if (arxiv) ArxivSearchScreen(arxivState, state.tasks, state.library, model.arxiv::edit, model.arxiv::search,
+        model::arxivImportPrompt, { arxiv = false; model.open(it) }, { tasks = true }, { arxiv = false })
     if (tasks) TasksDialog(model, state.tasks) { tasks = false }
     if (state.pendingUris.isNotEmpty()) DestinationDialog("导入 ${state.pendingUris.size} 份 PDF", "开始导入", state.library.folders, null, model::createFolder, model::dismissImport) { model.import(it); tasks = true }
+    state.pendingArxiv?.let { article -> DestinationDialog("下载 ${article.id}", "后台下载", state.library.folders, null, model::createFolder,
+        { model.arxivImportPrompt(null) }) { model.importArxiv(it) } }
     if (state.error != null) AlertDialog(onDismissRequest = { model.error(null) }, title = { Text("操作提示") }, text = { Text(state.error!!) }, confirmButton = { TextButton(onClick = { model.error(null) }) { Text("知道了") } })
 }
 
 @Composable
-private fun LibraryScreen(model: PaperDeskModel, state: AppState, onImport: () -> Unit, onSettings: () -> Unit, onTasks: () -> Unit, onCloud: () -> Unit) {
+private fun LibraryScreen(model: PaperDeskModel, state: AppState, onImport: () -> Unit, onSettings: () -> Unit, onTasks: () -> Unit, onCloud: () -> Unit, onArxiv: (String) -> Unit) {
     val cloud by model.cloud.state.collectAsStateWithLifecycle()
     var query by rememberSaveable { mutableStateOf("") }
     var folder by rememberSaveable { mutableStateOf("*") }
@@ -120,6 +129,7 @@ private fun LibraryScreen(model: PaperDeskModel, state: AppState, onImport: () -
             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
                 placeholder = { Text("搜索论文标题或正文") }, leadingIcon = { Icon(Icons.Outlined.Search, null) },
                 trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Outlined.Close, "清空搜索") } }, shape = RoundedCornerShape(18.dp))
+            TextButton(onClick = { onArxiv(query) }) { Icon(Icons.Outlined.TravelExplore, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("arXiv 在线搜索") }
             Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { FolderPicker(folder.takeUnless { it == "*" }, folders, "全部论文", { folder = it ?: "*" }) }
                 IconButton(onClick = { newFolder = true }) { Icon(Icons.Outlined.CreateNewFolder, "新建文件夹") }
@@ -184,7 +194,7 @@ private fun FolderDialog(folders: List<Folder>, initialParent: String?, create: 
 }
 
 @Composable
-private fun DestinationDialog(title: String, action: String, folders: List<Folder>, initial: String?, create: suspend (String, String?) -> Folder, onDismiss: () -> Unit, onChoose: (String?) -> Unit) {
+internal fun DestinationDialog(title: String, action: String, folders: List<Folder>, initial: String?, create: suspend (String, String?) -> Folder, onDismiss: () -> Unit, onChoose: (String?) -> Unit) {
     var selected by remember { mutableStateOf(initial) }; var creating by remember { mutableStateOf(false) }
     AlertDialog(onDismissRequest = onDismiss, title = { Text(title) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -204,6 +214,7 @@ private fun TasksDialog(model: PaperDeskModel, tasks: List<ImportTask>, onDismis
                 Text(task.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text(task.detail, style = MaterialTheme.typography.bodySmall, color = if (task.failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 6.dp))
                 if (!task.done) { LinearProgressIndicator(progress = { task.progress }, modifier = Modifier.fillMaxWidth()); TextButton(onClick = { model.cancelImport(task.id) }) { Text("取消") } }
+                else if (task.article != null && task.paperId == null) TextButton(onClick = { model.retryImport(task.id) }) { Text("重试下载") }
             } }
         }
     }, confirmButton = { TextButton(onClick = onDismiss) { Text("继续使用") } }, dismissButton = { TextButton(onClick = model::clearFinished) { Text("清除已完成") } })
@@ -231,7 +242,7 @@ private fun SettingsDialog(model: PaperDeskModel, initial: ModelSettings, onDism
             Text("密钥使用 Android Keystore 加密保存。切换服务地址后请重新填写密钥；留空保存会删除该服务已存的密钥。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(verticalAlignment = Alignment.CenterVertically) { Column(Modifier.weight(1f)) { Text("发送当前页图片"); Text("需视觉模型，会上传此页并增加用量", style = MaterialTheme.typography.bodySmall) }; Switch(images, { images = it }) }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            Text("PaperDesk Android 0.1.0 · 独立本地书库\n此版本不连接 Mac 或百度网盘。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("PaperDesk Android ${BuildConfig.VERSION_NAME} · 独立本地书库\n可在书库页面使用 arXiv 搜索或连接百度网盘。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }, confirmButton = { TextButton(enabled = !saving && modelId.isNotBlank(), onClick = {
         scope.launch { saving = true; try { model.saveSettings(ModelSettings(url, modelId, images), secret); onDismiss() } catch (e: Exception) { error = e.message ?: "设置保存失败。" } finally { saving = false } }

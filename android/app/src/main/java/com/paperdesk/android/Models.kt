@@ -7,7 +7,7 @@ import java.util.UUID
 
 data class Paper(val id: String, val title: String, val hash: String, val pageCount: Int,
     val page: Int = 0, val folderId: String? = null, val addedAt: Long = System.currentTimeMillis(),
-    val openedAt: Long = addedAt, val indexedPages: Int = 0)
+    val openedAt: Long = addedAt, val indexedPages: Int = 0, val arxivId: String? = null)
 data class Folder(val id: String = UUID.randomUUID().toString(), val name: String, val parentId: String? = null)
 data class Note(val id: String = UUID.randomUUID().toString(), val paperId: String, val page: Int,
     val quote: String = "", val body: String, val createdAt: Long = System.currentTimeMillis())
@@ -16,7 +16,8 @@ data class Message(val id: String = UUID.randomUUID().toString(), val paperId: S
     val role: String, val text: String, val sources: List<Source> = emptyList(), val status: String = "complete")
 data class Library(val papers: List<Paper> = emptyList(), val folders: List<Folder> = emptyList())
 data class ImportTask(val id: String = UUID.randomUUID().toString(), val title: String,
-    val progress: Float = 0f, val detail: String = "等待导入", val done: Boolean = false, val failed: Boolean = false)
+    val progress: Float = 0f, val detail: String = "等待导入", val done: Boolean = false, val failed: Boolean = false,
+    val article: ArxivArticle? = null, val folderId: String? = null, val paperId: String? = null)
 enum class Scope(val label: String) { AUTO("自动识别"), PAGE("当前页"), SELECTION("选中内容"), DOCUMENT("全文相关内容") }
 data class ModelSettings(val baseUrl: String = "https://api.openai.com/v1", val model: String = "",
     val sendImage: Boolean = false)

@@ -22,6 +22,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.OutputStream
 import java.util.UUID
 
 class LibraryStore(private val context: Context, name: String = "paperdesk.db", directory: String = "papers") : SQLiteOpenHelper(context, name, null, 2) {
@@ -47,7 +48,11 @@ class LibraryStore(private val context: Context, name: String = "paperdesk.db", 
     private fun <T> query(sql: String, args: Array<String> = emptyArray(), decode: (Cursor) -> T): List<T> =
         readableDatabase.rawQuery(sql, args).use { cursor -> buildList { while (cursor.moveToNext()) add(decode(cursor)) } }
     fun library(): Library = Library(
-        query("SELECT * FROM papers ORDER BY opened_at DESC") { Paper(it.string("id"), it.string("title"), it.string("hash"), it.number("page_count"), it.number("page"), it.string("folder_id"), it.long("added_at"), it.long("opened_at"), it.number("indexed_pages")) },
+        query("SELECT * FROM papers ORDER BY opened_at DESC") {
+            val extra = cloudMetadata("paper", it.string("id"))
+            Paper(it.string("id"), it.string("title"), it.string("hash"), it.number("page_count"), it.number("page"), it.string("folder_id"), it.long("added_at"), it.long("opened_at"), it.number("indexed_pages"),
+                ArxivIdentifier.parse(extra.optJSONObject("arxiv")?.optString("id") ?: extra.optString("sourceURL")))
+        },
         query("SELECT * FROM folders ORDER BY name COLLATE NOCASE") { Folder(it.string("id"), it.string("name"), it.string("parent_id")) })
     suspend fun createFolder(name: String, parentId: String?): Folder = withContext(Dispatchers.IO) { mutex.withLock {
         val folder = Folder(name = FolderRules.validate(name, parentId, library().folders), parentId = parentId)
@@ -62,18 +67,30 @@ class LibraryStore(private val context: Context, name: String = "paperdesk.db", 
         }
     }.getOrNull()?.take(240) ?: "导入的论文.pdf"
 
-    suspend fun import(uri: Uri, folderId: String?, progress: (Float, String) -> Unit): Pair<Paper, Boolean> = withContext(Dispatchers.IO) { importSlots.withPermit {
+    suspend fun import(uri: Uri, folderId: String?, progress: (Float, String) -> Unit): Pair<Paper, Boolean> = withContext(Dispatchers.IO) {
         require(uri.scheme == "content") { "请选择系统文件选择器中的 PDF。" }
+        importSource(displayName(uri).removeSuffix(".pdf"), folderId, null, progress) { output, check ->
+            context.contentResolver.openInputStream(uri)?.use { ImportPolicy.copy(it, output, check) }
+                ?: error("无法读取文件，请重新选择。")
+        }
+    }
+    suspend fun importArxiv(input: File, article: ArxivArticle, folderId: String?, progress: (Float, String) -> Unit): Pair<Paper, Boolean> {
+        require(ArxivIdentifier.parse(article.id) == article.id) { "arXiv 编号无效。" }
+        return importSource(article.title.take(500), folderId, article, progress) { output, check ->
+            input.inputStream().use { ImportPolicy.copy(it, output, check) }
+        }
+    }
+    private suspend fun importSource(title: String, folderId: String?, article: ArxivArticle?, progress: (Float, String) -> Unit,
+        copy: (OutputStream, () -> Unit) -> String): Pair<Paper, Boolean> = withContext(Dispatchers.IO) { importSlots.withPermit {
+        require(folderId == null || library().folders.any { it.id == folderId }) { "目标文件夹不存在，请重新选择。" }
         val temp = File.createTempFile("import-", ".tmp", directory)
         var installed: File? = null
         try {
             val taskContext = currentCoroutineContext()
             progress(.05f, "复制 PDF")
-            val hash = context.contentResolver.openInputStream(uri)?.use { input ->
-                temp.outputStream().use { output -> ImportPolicy.copy(input, output) { taskContext.ensureActive() } }
-            } ?: error("无法读取文件，请重新选择。")
+            val hash = temp.outputStream().use { output -> copy(output) { taskContext.ensureActive() } }
             mutex.withLock {
-                library().papers.find { it.hash == hash }?.let { return@withContext it to false }
+                existingImport(hash, article)?.let { return@withContext it to false }
             }
             val paper: Paper
             val texts = mutableMapOf<Int, String>()
@@ -89,12 +106,12 @@ class LibraryStore(private val context: Context, name: String = "paperdesk.db", 
                         texts[page] = text.take(minOf(40_000, remaining)); remaining -= texts.getValue(page).length
                         if (remaining <= 0) break
                     }
-                    paper = Paper(UUID.randomUUID().toString(), displayName(uri).removeSuffix(".pdf"), hash, pdf.pageCount,
-                        folderId = folderId?.takeIf { id -> library().folders.any { it.id == id } }, indexedPages = texts.size)
+                    paper = Paper(UUID.randomUUID().toString(), title, hash, pdf.pageCount,
+                        folderId = folderId, indexedPages = texts.size, arxivId = article?.id)
             }
             mutex.withLock {
                 // Another import may have finished while this PDF was being indexed.
-                library().papers.find { it.hash == hash }?.let { return@withContext it to false }
+                existingImport(hash, article)?.let { return@withContext it to false }
                 taskContext.ensureActive()
                 val destination = file(paper)
                 if (!destination.exists()) {
@@ -108,6 +125,7 @@ class LibraryStore(private val context: Context, name: String = "paperdesk.db", 
                         put("opened_at", paper.openedAt); put("indexed_pages", paper.indexedPages)
                     })
                     texts.forEach { (page, text) -> writableDatabase.insertOrThrow("pages", null, ContentValues().apply { put("paper_id", paper.id); put("page", page); put("text", text) }) }
+                    if (article != null) saveArxiv(paper.id, article)
                     writableDatabase.setTransactionSuccessful()
                 } finally { writableDatabase.endTransaction() }
                 installed = null
@@ -115,6 +133,17 @@ class LibraryStore(private val context: Context, name: String = "paperdesk.db", 
             }
         } finally { temp.delete(); installed?.delete() }
     } }
+    private fun existingImport(hash: String, article: ArxivArticle?): Paper? {
+        val paper = library().papers.find { it.hash == hash || (article != null && it.arxivId != null && ArxivIdentifier.base(it.arxivId) == ArxivIdentifier.base(article.id)) } ?: return null
+        if (article != null && paper.arxivId == null) { saveArxiv(paper.id, article); return paper.copy(arxivId = article.id) }
+        return paper
+    }
+    private fun saveArxiv(id: String, article: ArxivArticle) {
+        val extra = cloudMetadata("paper", id).put("sourceURL", article.abstractUrl).put("arxiv", JSONObject()
+            .put("id", article.id).put("title", article.title).put("authors", JSONArray(article.authors))
+            .put("summary", article.summary).put("published", article.published).put("category", article.category))
+        cloudMetadata("paper", id, extra)
+    }
     fun pages(id: String): Map<Int, String> = query("SELECT page,text FROM pages WHERE paper_id=? ORDER BY page", arrayOf(id)) { it.number("page") to it.string("text") }.toMap()
     fun matchingPapers(text: String): Set<String> = query("SELECT DISTINCT paper_id FROM pages WHERE instr(lower(text), lower(?)) > 0", arrayOf(text)) { it.string("paper_id") }.toSet()
     fun position(paper: Paper, page: Int) { writableDatabase.update("papers", ContentValues().apply { put("page", page.coerceIn(0, paper.pageCount - 1)); put("opened_at", System.currentTimeMillis()) }, "id=?", arrayOf(paper.id)) }

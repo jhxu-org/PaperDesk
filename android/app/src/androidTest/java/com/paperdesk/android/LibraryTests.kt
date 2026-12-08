@@ -15,6 +15,33 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class LibraryTests {
+    @Test fun arxivDownloadImportsIntoNestedFolderPreservesMetadataAndDeduplicatesVersions() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>(); val name = "qa-${UUID.randomUUID()}"
+        var store = LibraryStore(context, "$name.db", name)
+        val fixture = File(context.cacheDir, "qa/arxiv-${UUID.randomUUID()}.pdf").apply { parentFile!!.mkdirs() }
+        val pdf = PdfDocument()
+        try {
+            val page = pdf.startPage(PdfDocument.PageInfo.Builder(595, 842, 1).create())
+            page.canvas.drawText("Synthetic arXiv import fixture", 40f, 80f, Paint().apply { textSize = 18f })
+            pdf.finishPage(page); fixture.outputStream().use { pdf.writeTo(it) }
+        } finally { pdf.close() }
+        try {
+            val parent = store.createFolder("研究", null); val child = store.createFolder("机器人", parent.id)
+            val article = ArxivArticle("2512.05964v1", "Synthetic Research", listOf("Test Author"), "Summary", "2025-12-01", "cs.AI")
+            val (paper, created) = store.importArxiv(fixture, article, child.id) { _, _ -> }
+            assertTrue(created); assertEquals(child.id, paper.folderId); assertEquals("Synthetic Research", paper.title)
+            val duplicate = store.importArxiv(fixture, article.copy(id = "2512.05964v2"), null) { _, _ -> }
+            assertFalse(duplicate.second); assertEquals(child.id, duplicate.first.folderId)
+            assertEquals(1, store.library().papers.size)
+            val cloud = store.captureCloud().papers.single().document
+            assertEquals(article.abstractUrl, cloud.getString("sourceURL")); assertEquals("Test Author", cloud.getJSONObject("arxiv").getJSONArray("authors").getString(0))
+            store.close(); store = LibraryStore(context, "$name.db", name)
+            assertEquals(article.id, store.library().papers.single().arxivId)
+            store.open(paper).use { assertEquals(1, it.pageCount) }
+            try { store.importArxiv(fixture, article, "missing-folder") { _, _ -> }; fail() } catch (_: IllegalArgumentException) { }
+            assertEquals(1, store.library().papers.size)
+        } finally { store.close(); context.deleteDatabase("$name.db"); File(context.filesDir, name).deleteRecursively(); fixture.delete() }
+    }
     @Test fun importsIndexesDeduplicatesAndPersistsNestedFoldersNotesAndProgress() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val namespace = "qa-${UUID.randomUUID()}"; val database = "$namespace.db"
