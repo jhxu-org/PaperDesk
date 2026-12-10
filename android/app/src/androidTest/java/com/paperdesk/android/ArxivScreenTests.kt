@@ -22,6 +22,7 @@ class ArxivScreenTests {
         compose.onNodeWithText("下载并导入").performClick()
         assertEquals("2512.05964", chosen?.id); assertEquals(0, submissions)
         compose.onNodeWithText("搜索 arXiv").performClick(); assertEquals(1, submissions)
+        compose.onNode(hasSetTextAction()).assertIsNotFocused()
         compose.onNodeWithContentDescription("清空 arXiv 搜索").performClick()
         compose.onNodeWithText("按编号直接下载").assertDoesNotExist()
         compose.onNodeWithText("搜索 arXiv").assertIsNotEnabled()

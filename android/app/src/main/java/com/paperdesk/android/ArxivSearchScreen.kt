@@ -21,6 +21,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -33,7 +34,7 @@ import kotlinx.coroutines.delay
 fun ArxivSearchScreen(state: ArxivSearchState, tasks: List<ImportTask>, library: Library,
     onQuery: (String) -> Unit, onSearch: (Boolean) -> Unit, onImport: (ArxivArticle) -> Unit,
     onOpen: (Paper) -> Unit, onTasks: () -> Unit, onDismiss: () -> Unit) {
-    val context = LocalContext.current; val focus = LocalFocusManager.current
+    val context = LocalContext.current
     var browserError by remember { mutableStateOf<String?>(null) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(state.retryAt) {
@@ -41,12 +42,14 @@ fun ArxivSearchScreen(state: ArxivSearchState, tasks: List<ImportTask>, library:
         while ((state.retryAt ?: 0) > now) { delay(1000); now = System.currentTimeMillis() }
     }
     val seconds = (((state.retryAt ?: 0) - now + 999) / 1000).coerceAtLeast(0)
-    fun search(more: Boolean = false) { focus.clearFocus(); onSearch(more) }
     fun browse(url: String) {
         try { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))); browserError = null }
         catch (_: Exception) { browserError = "未找到可用的浏览器，请安装或启用浏览器。" }
     }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        val focus = LocalFocusManager.current
+        val keyboard = LocalSoftwareKeyboardController.current
+        fun search(more: Boolean = false) { focus.clearFocus(); keyboard?.hide(); onSearch(more) }
         Surface(Modifier.fillMaxSize()) {
             Scaffold(topBar = {
                 TopAppBar(title = { Text("arXiv 在线搜索") }, navigationIcon = {
@@ -124,7 +127,7 @@ fun ArxivSearchScreen(state: ArxivSearchState, tasks: List<ImportTask>, library:
 private fun ArxivArticleCard(article: ArxivArticle, tasks: List<ImportTask>, library: Library,
     onImport: (ArxivArticle) -> Unit, onOpen: (Paper) -> Unit, onTasks: () -> Unit, onBrowser: () -> Unit) {
     var expanded by rememberSaveable(article.id) { mutableStateOf(false) }
-    Card(Modifier.fillMaxWidth()) {
+    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(article.title, style = MaterialTheme.typography.titleMedium)
             if (article.authors.isNotEmpty()) Text(article.authors.joinToString(", "), style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
