@@ -55,7 +55,7 @@ fun CloudScreen(controller: CloudController, local: Library, onDismiss: () -> Un
                     }
                     if (tab == 0) {
                         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("云端 PDF 按需下载；同步会上传本机全部论文和笔记。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("先同步文件夹，再上传本机论文和笔记。云端 PDF 按需下载。", color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(onClick = { controller.sync(state.appKey, state.secret, state.root) }, enabled = state.connected && !state.busy, modifier = Modifier.weight(1f)) { Text("同步本机论文") }
                                 OutlinedButton(onClick = { controller.sync(state.appKey, state.secret, state.root, catalogOnly = true) }, enabled = state.connected && !state.busy, modifier = Modifier.weight(1f)) { Text("刷新云端列表") }
@@ -63,25 +63,10 @@ fun CloudScreen(controller: CloudController, local: Library, onDismiss: () -> Un
                             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), label = { Text("搜索云端论文") }, singleLine = true,
                                 trailingIcon = { if (query.isNotEmpty()) TextButton(onClick = { query = "" }) { Text("清空") } })
                         }
-                        val folders = state.catalog?.folders.orEmpty().map { Folder(it.getString("id"), it.getString("name"), it.optional("parentID")) }
-                        val papers = state.catalog?.papers.orEmpty().filter { query.isBlank() || it.title.contains(query, true) || FolderRules.path(it.document.optional("folderID"), folders).contains(query, true) }
-                        val localHashes = local.papers.map { it.hash }.toSet()
-                        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            if (papers.isEmpty()) item { Text(if (!state.connected) "先到连接设置登录百度网盘。" else if (state.catalog == null) "点击刷新云端列表。只读取目录，不下载 PDF。" else "没有找到云端论文。") }
-                            items(papers, key = { it.hash }) { paper ->
-                                Card(Modifier.fillMaxWidth()) {
-                                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text(paper.title, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                                        Text("${FolderRules.path(paper.document.optional("folderID"), folders)} · ${paper.pages} 页 · ${"%.1f".format(paper.byteCount / 1048576.0)} MB", style = MaterialTheme.typography.bodySmall)
-                                        if (paper.hash in localHashes) Text("已在手机 · 可离线阅读", color = MaterialTheme.colorScheme.primary)
-                                        else OutlinedButton(onClick = { controller.download(paper.hash) }, enabled = !state.busy) { Text("下载到手机") }
-                                    }
-                                }
-                            }
-                        }
+                        CloudCatalog(state, local, query, controller::download)
                     } else Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         Text(if (state.connected) "已连接 · ${state.account ?: "百度网盘"}" else "连接你的论文云书库", style = MaterialTheme.typography.titleLarge)
-                        Text("使用与 Mac 相同的应用凭据、百度账号和网盘目录。云端只读取论文列表，选择下载后才占用 PDF 存储空间。")
+                        Text("使用与 Mac 相同的应用凭据、百度账号和网盘目录。登录后会先将全部文件夹同步到手机，包含空目录。PDF 仅在你选择下载时保存到手机。")
                         OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), label = { Text("AppKey") }, singleLine = true, enabled = state.loaded && !state.busy)
                         OutlinedTextField(secret, { secret = it }, Modifier.fillMaxWidth(), label = { Text("SecretKey") }, singleLine = true,
                             visualTransformation = PasswordVisualTransformation(), enabled = state.loaded && !state.busy)
@@ -96,6 +81,46 @@ fun CloudScreen(controller: CloudController, local: Library, onDismiss: () -> Un
                         Text("连接后，本机导入论文和新增笔记会自动排队上传，也可点击“同步本机论文”。云端尚未下载的论文会保留在云端版本中。已有论文的本地分类和阅读位置保留，笔记按内容去重；不传播删除，也不上传聊天记录或模型密钥。")
                         Text("Mac 端先保存到百度网盘；取回手机新增内容时，在 Mac 刷新版本并恢复最新版本。可关闭此页面继续阅读；应用进程被结束后，未完成传输需再次同步。", style = MaterialTheme.typography.bodySmall)
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ColumnScope.CloudCatalog(state: CloudState, local: Library, query: String, onDownload: (String) -> Unit) {
+    var selectedFolder by remember { mutableStateOf<String?>(null) }
+    val folders = remember(state.catalog) {
+        state.catalog?.folders.orEmpty().map { Folder(it.getString("id"), it.getString("name"), it.optional("parentID")) }
+    }
+    val paths = remember(folders) { FolderRules.paths(folders) }
+    val activeFolder = selectedFolder?.takeIf { id -> folders.any { it.id == id } }
+    if (folders.isNotEmpty()) Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+        FolderPicker(activeFolder, folders, "全部文件夹（${folders.size}）") { selectedFolder = it }
+    }
+    val papers = remember(state.catalog, activeFolder, query) {
+        val selected = activeFolder?.let { FolderRules.descendants(it, folders) }
+        state.catalog?.papers.orEmpty().filter {
+            val parent = it.document.optional("folderID")
+            (selected == null || parent in selected) && (query.isBlank() || it.title.contains(query, true) ||
+                (paths[parent] ?: "未分类").contains(query, true))
+        }
+    }
+    val localHashes = remember(local.papers) { local.papers.map { it.hash }.toSet() }
+    LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (papers.isEmpty()) item { Text(when {
+            !state.connected -> "先到连接设置登录百度网盘。"
+            state.catalog == null -> "刷新云端列表可将目录同步到手机，不下载 PDF。"
+            activeFolder != null && query.isBlank() -> "此文件夹及其子目录暂无云端论文。"
+            else -> "没有找到云端论文。"
+        }) }
+        items(papers, key = { it.hash }) { paper ->
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(paper.title, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Text("${paths[paper.document.optional("folderID")] ?: "未分类"} · ${paper.pages} 页 · ${"%.1f".format(paper.byteCount / 1048576.0)} MB", style = MaterialTheme.typography.bodySmall)
+                    if (paper.hash in localHashes) Text("已在手机 · 可离线阅读", color = MaterialTheme.colorScheme.primary)
+                    else OutlinedButton(onClick = { onDownload(paper.hash) }, enabled = !state.busy) { Text("下载到手机") }
                 }
             }
         }

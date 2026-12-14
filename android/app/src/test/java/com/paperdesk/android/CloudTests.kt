@@ -23,6 +23,42 @@ class CloudTests {
                 .put("rects", JSONArray().put(JSONObject().put("x", 10.0).put("y", 20.0).put("width", 30.0).put("height", 40.0))).put("createdAt", 800000000.5)), size)
     }
     private fun folder(name: String, parent: String? = null) = JSONObject().put("id", UUID.randomUUID().toString()).put("name", name).put("createdAt", 800000000.5).put("parentID", parent)
+    @Test fun cloudFolderIdentityWinsOverStaleNamesEvenWhenNewFolderReusesTheOldName() {
+        val local = Folder(name = "Robotics")
+        val alias = Folder(name = "Notes", parentId = local.id)
+        val parent = folder("Moved").put("id", local.id.uppercase())
+        val replacement = folder("Robotics")
+        val linked = folder("Reading", parent.getString("id"))
+        val newChild = folder("Notes", replacement.getString("id"))
+        val tree = CloudArchive.orderedFolders(listOf(replacement, newChild, linked, parent))
+        val matches = CloudFolders.resolve(listOf(local, alias), mapOf(alias.id to linked.getString("id")), tree)
+            .associate { it.source.getString("id") to it.folder }
+        assertEquals(local.id, matches.getValue(parent.getString("id")).id)
+        assertEquals(alias.id, matches.getValue(linked.getString("id")).id)
+        assertEquals(local.id, matches.getValue(linked.getString("id")).parentId)
+        assertEquals(replacement.getString("id"), matches.getValue(newChild.getString("id")).parentId)
+        assertEquals(4, matches.values.map { it.id }.toSet().size)
+    }
+    @Test fun staleLocalTreeCannotRevertRemoteMovesDuringUpload() {
+        val parent = folder("Parent")
+        val moved = folder("Cloud name", parent.getString("id"))
+        val stale = JSONObject(moved.toString()).put("name", "Old name").apply { remove("parentID") }
+        val localChild = folder("Local child", stale.getString("id"))
+        val remote = CloudSnapshot(listOf(parent, moved), emptyList())
+        val merged = CloudArchive.union(remote, CloudSnapshot(listOf(localChild, stale), emptyList()))
+        assertEquals(3, merged.folders.size)
+        val saved = merged.folders.single { it.getString("id") == moved.getString("id") }
+        assertEquals("Cloud name", saved.getString("name"))
+        assertEquals(parent.getString("id"), saved.getString("parentID"))
+        assertEquals(moved.getString("id"), merged.folders.single { it.getString("name") == "Local child" }.getString("parentID"))
+    }
+    @Test fun duplicateSiblingsAndCaseVariantIdentitiesAreRejectedBeforeMerge() {
+        val parent = folder("Root")
+        val child = folder("Notes", parent.getString("id"))
+        for (invalid in listOf(folder("notes", parent.getString("id")), folder("Other").put("id", child.getString("id").uppercase()))) {
+            assertThrows(IllegalStateException::class.java) { CloudSnapshot(listOf(parent, child, invalid), emptyList()).encode() }
+        }
+    }
     @Test fun macFormatPreservesDatesNestedFoldersRectsAndCloudOnlyMetadata() {
         val parent = folder("研究"); val child = folder("精读", parent.getString("id")); val paper = paper(folder = child.getString("id"))
         paper.document.put("sourceURL", "https://arxiv.org/abs/2401.00001")

@@ -137,8 +137,16 @@ private fun LibraryScreen(model: PaperDeskModel, state: AppState, onImport: () -
             if (papers.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(bottom = 70.dp)) {
                     Icon(Icons.AutoMirrored.Outlined.MenuBook, null, Modifier.size(56.dp), tint = MaterialTheme.colorScheme.primary)
-                    Text(if (query.isEmpty()) "把好论文放进口袋" else "没有找到相关论文", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 18.dp))
-                    Text(if (query.isEmpty()) "导入 PDF，随时阅读、记笔记、讨论。" else "试试其他关键词，或清空搜索。", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 10.dp))
+                    Text(when {
+                        query.isNotEmpty() -> "没有找到相关论文"
+                        selected != null -> "此目录下暂无本地论文"
+                        else -> "把好论文放进口袋"
+                    }, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(top = 18.dp))
+                    Text(when {
+                        query.isNotEmpty() -> "试试其他关键词，或清空搜索。"
+                        selected != null && cloud.connected -> "可从百度网盘按需下载论文，或导入 PDF。"
+                        else -> "导入 PDF，随时阅读、记笔记、讨论。"
+                    }, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 10.dp))
                 }
             } else LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(bottom = 100.dp)) {
                 items(papers, key = { it.id }) { paper ->
@@ -162,7 +170,7 @@ private fun LibraryScreen(model: PaperDeskModel, state: AppState, onImport: () -
 }
 
 @Composable
-private fun FolderPicker(selected: String?, folders: List<Folder>, rootLabel: String = "未分类", onSelect: (String?) -> Unit) {
+internal fun FolderPicker(selected: String?, folders: List<Folder>, rootLabel: String = "未分类", onSelect: (String?) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         OutlinedButton(onClick = { expanded = true }) {
@@ -172,7 +180,8 @@ private fun FolderPicker(selected: String?, folders: List<Folder>, rootLabel: St
         }
         DropdownMenu(expanded, { expanded = false }, modifier = Modifier.heightIn(max = 360.dp).widthIn(max = 360.dp)) {
             DropdownMenuItem(text = { Text(rootLabel) }, onClick = { onSelect(null); expanded = false })
-            folders.sortedBy { FolderRules.path(it.id, folders) }.forEach { f -> DropdownMenuItem(text = { Text(FolderRules.path(f.id, folders)) }, onClick = { onSelect(f.id); expanded = false }) }
+            val entries = remember(folders) { FolderRules.paths(folders).entries.sortedBy { it.value } }
+            entries.forEach { (id, path) -> DropdownMenuItem(text = { Text(path) }, onClick = { onSelect(id); expanded = false }) }
         }
     }
 }

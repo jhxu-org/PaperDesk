@@ -23,12 +23,13 @@ data class ModelSettings(val baseUrl: String = "https://api.openai.com/v1", val 
     val sendImage: Boolean = false)
 
 object FolderRules {
+    fun nameKey(name: String): String = java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFC).lowercase()
     fun validate(name: String, parentId: String?, folders: List<Folder>): String {
         val cleaned = name.trim()
         require(cleaned.isNotEmpty() && cleaned.length <= 80) { "文件夹名称需要 1–80 个字符。" }
         require(cleaned.none { it.isISOControl() || it == '/' || it == '\\' }) { "名称不能包含斜杠或控制字符。" }
         require(parentId == null || folders.any { it.id == parentId }) { "上级文件夹不存在。" }
-        require(folders.none { it.parentId == parentId && it.name.equals(cleaned, ignoreCase = true) }) { "同一目录下已有这个文件夹。" }
+        require(folders.none { it.parentId == parentId && nameKey(it.name) == nameKey(cleaned) }) { "同一目录下已有这个文件夹。" }
         return cleaned
     }
     fun path(id: String?, folders: List<Folder>): String {
@@ -38,6 +39,21 @@ object FolderRules {
             names.add(folder.name); current = folder.parentId
         }
         return names.reversed().joinToString(" / ").ifEmpty { "未分类" }
+    }
+    /** Build each display path once, even for a large catalog with many nested folders. */
+    fun paths(folders: List<Folder>): Map<String, String> {
+        val children = folders.groupBy { it.parentId }
+        val paths = mutableMapOf<String, String>()
+        val queue = children[null].orEmpty().toMutableList()
+        var index = 0
+        while (index < queue.size) {
+            val folder = queue[index++]
+            if (folder.id in paths) continue
+            val parent = folder.parentId?.let { paths[it] }
+            paths[folder.id] = if (parent == null) folder.name else "$parent / ${folder.name}"
+            queue.addAll(children[folder.id].orEmpty())
+        }
+        return paths
     }
     fun descendants(id: String, folders: List<Folder>): Set<String> {
         val result = mutableSetOf(id)

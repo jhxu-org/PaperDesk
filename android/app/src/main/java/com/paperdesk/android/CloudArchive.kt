@@ -53,21 +53,11 @@ object CloudArchive {
             val root = JSONObject(text)
             require(root.getInt("schemaVersion") in 1..2)
             uuid(root.getString("id")); validDate(root.getDouble("createdAt"))
-            val folders = root.getJSONArray("folders").objects(); val papers = root.getJSONArray("papers").objects()
-            require(folders.size <= 1000 && papers.size <= 10000)
-            val folderIds = folders.map { it.getString("id") }.toSet()
-            require(folderIds.size == folders.size)
-            folders.forEach { f ->
-                uuid(f.getString("id")); val name = f.getString("name")
-                require(name.length in 1..80 && name.isNotBlank() && name.none { it.isISOControl() }); validDate(f.getDouble("createdAt"))
-                val parent = f.optional("parentID"); require(parent == null || parent in folderIds)
-                require(root.getInt("schemaVersion") != 1 || parent == null)
-            }
-            val ordered = mutableListOf<JSONObject>(); val pending = folders.toMutableList(); val seen = mutableSetOf<String>()
-            while (pending.isNotEmpty()) {
-                val next = pending.filter { it.optional("parentID") == null || it.optional("parentID") in seen }
-                require(next.isNotEmpty()); next.forEach { seen.add(it.getString("id")) }; ordered.addAll(next); pending.removeAll(next.toSet())
-            }
+            val ordered = orderedFolders(root.getJSONArray("folders").objects())
+            require(root.getInt("schemaVersion") != 1 || ordered.all { it.optional("parentID") == null })
+            val folderIds = ordered.map { it.getString("id") }.toSet()
+            val papers = root.getJSONArray("papers").objects()
+            require(papers.size <= 10000)
             val ids = mutableSetOf<String>(); val hashes = mutableSetOf<String>()
             val decoded = papers.map { p ->
                 val d = p.getJSONObject("document"); val notes = p.getJSONArray("notes").objects()
@@ -92,6 +82,25 @@ object CloudArchive {
             return CloudSnapshot(ordered, decoded, root.getString("id"), root.getDouble("createdAt"))
         } catch (_: Exception) { error("云端备份格式无效或版本不受支持，未修改本地书库。") }
     }
+    internal fun orderedFolders(folders: List<JSONObject>): List<JSONObject> {
+        require(folders.size <= 1000) { "云端目录超过 1,000 个文件夹。" }
+        val ids = mutableSetOf<String>()
+        val siblings = mutableSetOf<Pair<String?, String>>()
+        folders.forEach { f ->
+            val id = f.getString("id"); uuid(id)
+            require(ids.add(id.lowercase())) { "云端文件夹编号重复。" }
+            val name = f.getString("name")
+            require(name.length in 1..80 && name.isNotBlank() && name.none { it.isISOControl() }) { "云端文件夹名称无效。" }
+            validDate(f.getDouble("createdAt"))
+            require(siblings.add(f.optional("parentID") to FolderRules.nameKey(name))) { "云端同级文件夹重名。" }
+        }
+        val children = folders.groupBy { it.optional("parentID") }
+        val ordered = children[null].orEmpty().toMutableList()
+        var index = 0
+        while (index < ordered.size) ordered.addAll(children[ordered[index++].getString("id")].orEmpty())
+        require(ordered.size == folders.size) { "云端目录存在循环或缺少上级，未修改本地书库。" }
+        return ordered
+    }
     fun validateMobile(snapshot: CloudSnapshot) {
         require(snapshot.papers.all { it.byteCount <= ImportPolicy.MAX_BYTES && it.pages <= 2000 }) {
             "此云端版本包含超过 100 MB 或 2,000 页的论文，手机暂不支持；本地书库未修改。"
@@ -104,20 +113,18 @@ object CloudArchive {
         .put(JSONArray(note.getJSONArray("rects").objects().map { rect -> JSONArray(listOf("x", "y", "width", "height").map { rect.getDouble(it) }) })).toString()
 
     /** Metadata union: cloud-only PDFs remain referenced without being downloaded to this device. */
-    fun union(remote: CloudSnapshot?, local: CloudSnapshot): CloudSnapshot {
+    fun union(remote: CloudSnapshot?, local: CloudSnapshot, remoteToLocal: Map<String, String> = emptyMap()): CloudSnapshot {
         if (remote == null) return local
         val folders = remote.folders.map { JSONObject(it.toString()) }.toMutableList()
-        val mapping = mutableMapOf<String, String>()
-        // Decode sorts parents before children, including locally created folders.
-        val ordered = decode(local.encode())
-        ordered.folders.forEach { source ->
+        // Invert the same mapping that placed the downloaded papers on the device.
+        val mapping = remoteToLocal.entries.associate { (remoteId, localId) -> localId to remoteId }.toMutableMap()
+        val byId = folders.associate { it.getString("id").lowercase() to it.getString("id") }
+        val byPath = folders.associate { (it.optional("parentID") to FolderRules.nameKey(it.getString("name"))) to it.getString("id") }
+        orderedFolders(local.folders).forEach { source ->
             val id = source.getString("id"); val parent = source.optional("parentID")?.let { mapping.getValue(it) }
-            val match = folders.find { it.getString("id").equals(id, true) }
-                ?: folders.find { it.optional("parentID") == parent && it.getString("name").equals(source.getString("name"), true) }
-            if (match != null) {
-                mapping[id] = match.getString("id")
-                if (match.getString("id").equals(id, true)) { match.put("name", source.getString("name")); match.put("parentID", parent) }
-            } else { folders.add(JSONObject(source.toString()).put("parentID", parent)); mapping[id] = id }
+            val match = mapping[id] ?: byId[id.lowercase()] ?: byPath[parent to FolderRules.nameKey(source.getString("name"))]
+            if (match == null) folders.add(JSONObject(source.toString()).put("parentID", parent))
+            mapping[id] = match ?: id
         }
         val papers = remote.papers.toMutableList()
         local.papers.forEach { incoming ->

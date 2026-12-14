@@ -52,10 +52,10 @@ class LibraryStore(private val context: Context, name: String = "paperdesk.db", 
             val extra = cloudMetadata("paper", it.string("id"))
             Paper(it.string("id"), it.string("title"), it.string("hash"), it.number("page_count"), it.number("page"), it.string("folder_id"), it.long("added_at"), it.long("opened_at"), it.number("indexed_pages"),
                 ArxivIdentifier.parse(extra.optJSONObject("arxiv")?.optString("id") ?: extra.optString("sourceURL")))
-        },
-        query("SELECT * FROM folders ORDER BY name COLLATE NOCASE") { Folder(it.string("id"), it.string("name"), it.string("parent_id")) })
+        }, folders())
+    private fun folders() = query("SELECT * FROM folders ORDER BY name COLLATE NOCASE") { Folder(it.string("id"), it.string("name"), it.string("parent_id")) }
     suspend fun createFolder(name: String, parentId: String?): Folder = withContext(Dispatchers.IO) { mutex.withLock {
-        val folder = Folder(name = FolderRules.validate(name, parentId, library().folders), parentId = parentId)
+        val folder = Folder(name = FolderRules.validate(name, parentId, folders()), parentId = parentId)
         writableDatabase.insertOrThrow("folders", null, ContentValues().apply { put("id", folder.id); put("name", folder.name); put("parent_id", parentId) })
         folder
     } }
@@ -190,8 +190,45 @@ class LibraryStore(private val context: Context, name: String = "paperdesk.db", 
         } finally { db.endTransaction() }
     } }
 
+    /** Directory sync is independent of PDF availability, size and mobile indexing limits. */
+    suspend fun mergeCloudFolders(sources: List<JSONObject>): Map<String, String> = withContext(Dispatchers.IO) { mutex.withLock {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val mapping = applyCloudFolders(db, sources)
+            currentCoroutineContext().ensureActive()
+            db.setTransactionSuccessful()
+            mapping
+        } finally { db.endTransaction() }
+    } }
+
+    private suspend fun applyCloudFolders(db: SQLiteDatabase, sources: List<JSONObject>): Map<String, String> {
+        if (sources.isEmpty()) return emptyMap()
+        val previous = folders().associateBy { it.id }
+        val metadata = query("SELECT id,json FROM cloud_metadata WHERE kind='folder'") { it.string("id") to it.string("json") }.toMap()
+        val links = metadata.mapValues { JSONObject(it.value).getString("id") }
+        val matches = CloudFolders.resolve(previous.values.toList(), links, CloudArchive.orderedFolders(sources))
+        val mapping = mutableMapOf<String, String>()
+        for ((source, folder) in matches) {
+            currentCoroutineContext().ensureActive()
+            val old = previous[folder.id]
+            if (old != folder) {
+                val values = ContentValues().apply { put("name", folder.name); put("parent_id", folder.parentId) }
+                if (old == null) {
+                    values.put("id", folder.id)
+                    db.insertOrThrow("folders", null, values)
+                } else check(db.update("folders", values, "id=?", arrayOf(folder.id)) == 1) { "文件夹同步失败，请刷新后重试。" }
+            }
+            // Store the remote identity even on a same-path match with a different SQLite ID.
+            if (metadata[folder.id] != source.toString()) cloudMetadata("folder", folder.id, source)
+            mapping[source.getString("id")] = folder.id
+        }
+        return mapping
+    }
+
     /** Check every PDF and build its index before a single metadata transaction; preserve local edits. */
-    suspend fun mergeCloud(snapshot: CloudSnapshot, files: Map<String, File>, progress: (Float, String) -> Unit): Int = withContext(Dispatchers.IO) { mutex.withLock {
+    suspend fun mergeCloud(snapshot: CloudSnapshot, files: Map<String, File>, folderMapping: Map<String, String>? = null,
+        progress: (Float, String) -> Unit): Int = withContext(Dispatchers.IO) { mutex.withLock {
         CloudArchive.validateMobile(snapshot)
         val before = library(); val original = before.papers.associateBy { it.hash }; val texts = mutableMapOf<String, Map<Int, String>>()
         for ((index, paper) in snapshot.papers.withIndex()) {
@@ -233,16 +270,7 @@ class LibraryStore(private val context: Context, name: String = "paperdesk.db", 
             db.beginTransaction()
             var added = 0
             try {
-                val folders = before.folders.toMutableList(); val mapping = mutableMapOf<String, String>()
-                snapshot.folders.forEach { source ->
-                    val old = source.getString("id"); val parent = source.optional("parentID")?.let { mapping.getValue(it) }
-                    val match = folders.find { it.id.equals(old, true) } ?: folders.find { it.parentId == parent && it.name.equals(source.getString("name"), true) }
-                    if (match != null) mapping[old] = match.id else {
-                        val folder = Folder(old, source.getString("name"), parent)
-                        db.insertOrThrow("folders", null, ContentValues().apply { put("id", folder.id); put("name", folder.name); put("parent_id", parent) })
-                        cloudMetadata("folder", folder.id, source); folders.add(folder); mapping[old] = folder.id
-                    }
-                }
+                val mapping = folderMapping ?: applyCloudFolders(db, snapshot.folders)
                 snapshot.papers.forEach { cloud ->
                     val d = cloud.document
                     val local = original[cloud.hash] ?: Paper(UUID.randomUUID().toString(), cloud.title, cloud.hash, cloud.pages,

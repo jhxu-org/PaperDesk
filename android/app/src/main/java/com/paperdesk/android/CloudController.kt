@@ -22,10 +22,14 @@ class CloudController(private val context: Context, private val scope: Coroutine
     private var task: Job? = null
     private var automatic: Job? = null
     init {
-        scope.launch(Dispatchers.IO) {
-            try { credentials = vault.read(); credentials?.let { c -> mutable.update { it.copy(appKey = c.appKey, secret = c.secret, root = c.root, connected = c.token != null, account = c.account) } } }
+        scope.launch {
+            try { credentials = withContext(Dispatchers.IO) { vault.read() }; credentials?.let { c -> mutable.update { it.copy(appKey = c.appKey, secret = c.secret, root = c.root, connected = c.token != null, account = c.account) } } }
+            catch (e: CancellationException) { throw e }
             catch (e: Exception) { mutable.update { it.copy(error = e.message) } }
-            finally { mutable.update { it.copy(loaded = true) }; localChanged() }
+            mutable.update { it.copy(loaded = true) }
+            credentials?.takeIf { it.token != null }?.let { config ->
+                launch("正在同步云端目录…") { withLibrary(config) { sync(catalogOnly = false) } }
+            }
         }
     }
     private suspend fun configure(key: String, secret: String, root: String): CloudCredentials {
@@ -66,11 +70,11 @@ class CloudController(private val context: Context, private val scope: Coroutine
                 val token = client.token(config.appKey, config.secret, code.device)
                 val connected = config.copy(token = token)
                 vault.save(connected); credentials = connected
-                mutable.update { it.copy(connected = true, code = null, status = "已连接百度网盘。可以开始同步。") }
+                mutable.update { it.copy(connected = true, code = null, status = "已连接百度网盘，准备同步目录…") }
                 // Account name is optional; a successful authorization must survive a uinfo failure.
                 val name = try { client.account(token.access) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
                 if (name != null) { credentials = connected.copy(account = name); vault.save(credentials!!); mutable.update { it.copy(account = name) } }
-                localChanged()
+                withLibrary(credentials!!) { sync(catalogOnly = false) }
                 return@launch
             } catch (e: BaiduFailure) {
                 when (e.code) { "authorization_pending" -> Unit; "slow_down" -> interval = minOf(30, interval + 5); else -> throw e }
@@ -86,46 +90,23 @@ class CloudController(private val context: Context, private val scope: Coroutine
         }
         return BaiduRemote(client, token.access)
     }
-    fun sync(key: String, secret: String, root: String, catalogOnly: Boolean = false) = launch("读取云端论文列表…") {
-        val config = configure(key, secret, root); val remote = remote(config)
-        val temp = File.createTempFile("cloud-", ".tmp", context.cacheDir).apply { delete(); check(mkdir()) }
-        try {
-            val version = CloudTransfer.latest(config.root, remote)
-            val catalog = version?.let { CloudTransfer.catalog(it, config.root, remote, temp) }
-            mutable.update { it.copy(catalog = catalog) }
-            currentCoroutineContext().ensureActive()
-            if (catalogOnly) {
-                update(1f, if (catalog == null) "此目录还没有云端版本。可以点击同步，将手机论文保存到网盘。" else "已获取 ${catalog.papers.size} 篇云端论文，仅下载列表，未下载 PDF。")
-            } else {
-                val files = store.library().papers.associate { it.hash to store.file(it) }
-                if (catalog != null) {
-                    val localCloud = catalog.select(files.keys)
-                    if (localCloud.papers.isNotEmpty()) store.mergeCloud(localCloud, files) { fraction, detail -> update(fraction * .25f, detail) }
-                    onChanged()
-                }
-                val local = store.captureCloud(); val combined = CloudArchive.union(catalog, local)
-                val currentFiles = store.library().papers.associate { it.hash to store.file(it) }
-                CloudTransfer.save(combined, currentFiles, config.root, remote, temp) { fraction, detail -> update(.25f + fraction * .75f, detail) }
-                mutable.update { it.copy(catalog = combined) }
-                update(1f, "同步完成：本机 ${local.papers.size} 篇已保存到云端，云端共 ${combined.papers.size} 篇。未下载其他 PDF。")
-            }
-        } finally { temp.deleteRecursively() }
-    }
-    fun download(hash: String) = launch("准备下载选中的论文…") {
-        val config = credentials ?: error("请先登录百度网盘。")
+    private suspend fun withLibrary(config: CloudCredentials, operation: suspend CloudLibrarySync.() -> Unit) {
         val remote = remote(config)
         val temp = File.createTempFile("cloud-", ".tmp", context.cacheDir).apply { delete(); check(mkdir()) }
         try {
-            // Re-read the manifest so a stale list can never select a different account's objects.
-            val version = CloudTransfer.latest(config.root, remote) ?: error("此目录还没有云端版本。")
-            val catalog = CloudTransfer.catalog(version, config.root, remote, temp)
-            mutable.update { it.copy(catalog = catalog) }
-            val selected = catalog.select(setOf(hash)); require(selected.papers.size == 1) { "最新云端版本中没有此论文，请刷新列表。" }
-            val local = store.library().papers.associate { it.hash to store.file(it) }
-            val (_, files) = CloudTransfer.fetch(selected, config.root, remote, temp, local) { fraction, detail -> update(fraction * .8f, detail) }
-            store.mergeCloud(selected, files) { fraction, detail -> update(.8f + fraction * .2f, detail) }
-            update(1f, "已下载到手机：${selected.papers.single().title}")
+            val library = CloudLibrarySync(store, remote, config.root, temp, { catalog ->
+                mutable.update { it.copy(catalog = catalog) }
+                // Publish the folders to the local library before any slow PDF transfers.
+                onChanged()
+            }, ::update)
+            library.operation()
         } finally { temp.deleteRecursively() }
+    }
+    fun sync(key: String, secret: String, root: String, catalogOnly: Boolean = false) = launch("正在同步云端目录…") {
+        withLibrary(configure(key, secret, root)) { sync(catalogOnly) }
+    }
+    fun download(hash: String) = launch("正在同步云端目录…") {
+        withLibrary(credentials ?: error("请先登录百度网盘。")) { download(hash) }
     }
     private fun update(progress: Float, status: String) { mutable.update { it.copy(progress = progress.coerceIn(0f, 1f), status = status) } }
     /** Coalesce local writes and retry on the next launch/change; never loop on a network failure. */
