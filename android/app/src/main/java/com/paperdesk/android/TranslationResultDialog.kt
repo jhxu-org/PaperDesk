@@ -1,14 +1,12 @@
 package com.paperdesk.android
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -29,6 +27,9 @@ internal fun TranslationResultDialog(result: TranslationResult, dismiss: () -> U
     AlertDialog(onDismissRequest = dismiss, title = {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("译文 · ${result.target.label}", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            IconButton(enabled = result.text.isNotBlank(), onClick = { Sharing.shareText(context, result.text) }) {
+                Icon(Icons.Outlined.Share, "分享译文")
+            }
             IconButton(onClick = dismiss, modifier = Modifier.size(32.dp)) { Icon(Icons.Outlined.Close, "关闭翻译") }
         }
     }, text = {
@@ -54,8 +55,7 @@ internal fun TranslationResultDialog(result: TranslationResult, dismiss: () -> U
         }
     }, confirmButton = { TextButton(onClick = discuss) { Text("继续讨论") } }, dismissButton = {
         TextButton(enabled = result.text.isNotBlank(), onClick = {
-            (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("译文", result.text))
-            copied = true
+            copied = Sharing.copyText(context, result.text)
         }) { Text(if (copied) "已复制" else "复制译文") }
     })
 }

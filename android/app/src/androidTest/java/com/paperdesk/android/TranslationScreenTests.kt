@@ -35,6 +35,7 @@ class TranslationScreenTests {
         compose.setContent { PaperDeskTheme { TranslationResultDialog(result, {}, {}, {}, { discussed = true }) } }
         compose.onNodeWithText("pseudoinverse").assertDoesNotExist()
         compose.onNodeWithText("复制译文").assertIsEnabled()
+        compose.onNodeWithContentDescription("分享译文").assertIsEnabled()
         assertFalse(discussed)
         compose.onNodeWithText("查看原文").performClick()
         compose.onNodeWithText("pseudoinverse").assertIsDisplayed()
@@ -48,6 +49,7 @@ class TranslationScreenTests {
         val result = TranslationResult("test", listOf(Source(0, "source")), TranslationLanguage.CHINESE)
         compose.setContent { PaperDeskTheme { TranslationResultDialog(result, { closed = true }, { stopped = true }, {}, { discussed = true }) } }
         compose.onNodeWithText("复制译文").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("分享译文").assertIsNotEnabled()
         compose.onNodeWithText("停止").performClick()
         assertTrue(stopped)
         compose.onNodeWithContentDescription("关闭翻译").performClick()

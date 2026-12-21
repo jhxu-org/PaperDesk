@@ -3,6 +3,8 @@ package com.paperdesk.android
 import android.graphics.Paint
 import android.graphics.Bitmap
 import android.graphics.pdf.PdfDocument
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
@@ -77,6 +79,21 @@ class ScreenTests {
         compose.runOnIdle { model.set(ViewModelProvider(context)[PaperDeskModel::class.java]); model.get().open(paper) }
         try {
             compose.waitUntil(15_000) { model.get().state.value.pdf != null && !model.get().state.value.loading }
+            compose.onNodeWithContentDescription("分享").performClick()
+            compose.onNodeWithText("分享整篇 PDF").assertIsDisplayed()
+            compose.onNodeWithText("选取本页文字").performClick()
+            if (model.get().state.value.pages[0].isNullOrBlank()) {
+                compose.onNodeWithText("知道了").performClick()
+            } else {
+                compose.onNodeWithText("第 1 页 · 选取文字").assertIsDisplayed()
+                compose.onNodeWithText("Synthetic test document", substring = true).assertExists()
+                compose.onNodeWithText("分享").assertIsNotEnabled()
+                compose.onNodeWithText("全选").performClick()
+                compose.onNodeWithText("复制").assertIsEnabled()
+                compose.onNodeWithText("分享").assertIsEnabled()
+                saveScreenshot("android-text-selection.png")
+                compose.onNodeWithContentDescription("关闭文字选取").performClick()
+            }
             compose.onNodeWithContentDescription("下一页").performClick()
             compose.waitUntil(5_000) { model.get().state.value.page == 1 }
             compose.onNodeWithText("笔记", useUnmergedTree = true).performClick()
@@ -85,6 +102,9 @@ class ScreenTests {
             compose.onNodeWithText("保存笔记").performClick()
             compose.waitUntil(5_000) { model.get().state.value.notes.isNotEmpty() }
             assertEquals(1, model.get().state.value.notes.single().page)
+            compose.onNodeWithText("选取文字").performClick()
+            compose.onNodeWithText("笔记 · 选取文字").assertIsDisplayed()
+            compose.onNodeWithContentDescription("关闭文字选取").performClick()
             store.save(Message(paperId = paper.id, role = "user", text = "Explain the formula."))
             store.save(Message(paperId = paper.id, role = "assistant", text = "**论文解读**\n\n比例为 \\(R=\\frac{BC}{BC+KL}\\)。证据来自 [p3]。\n\n<img src=\"https://example.com/tracker\" onerror=\"window.injected=true\">", sources = listOf(Source(2, "synthetic evidence"))))
             compose.runOnIdle { model.get().open(store.library().papers.first { it.id == paper.id }.copy(page = 1)) }
@@ -103,6 +123,50 @@ class ScreenTests {
             }) }
             compose.waitUntil(10_000) { painted.get() }
             saveScreenshot("android-chat.png")
+            // The link must be tapped by a user. Scripted navigation cannot launch a selector.
+            context.runOnUiThread {
+                val view = checkNotNull(web(context.window.decorView))
+                view.evaluateJavascript("""
+                    (() => {
+                        const link = document.querySelector('.user a.select-text');
+                        link.scrollIntoView({block:'center'});
+                        const rect = link.getBoundingClientRect();
+                        return [(rect.x + rect.width / 2) * devicePixelRatio, (rect.y + rect.height / 2) * devicePixelRatio];
+                    })()
+                """.trimIndent()) { coords ->
+                    val point = org.json.JSONArray(coords)
+                    val start = SystemClock.uptimeMillis()
+                    listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP).forEach { action ->
+                        val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
+                            point.getDouble(0).toFloat(), point.getDouble(1).toFloat(), 0)
+                        try { view.dispatchTouchEvent(event) } finally { event.recycle() }
+                    }
+                }
+            }
+            compose.waitUntil(5_000) { compose.onAllNodesWithText("消息 · 选取文字").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Explain the formula.").assertIsDisplayed()
+            compose.onNodeWithContentDescription("关闭文字选取").performClick()
+            val selection = AtomicReference("")
+            context.runOnUiThread {
+                web(context.window.decorView)?.evaluateJavascript("""
+                    (() => {
+                        const text = document.querySelector('.user .body').firstChild;
+                        const range = document.createRange(); range.setStart(text, 0); range.setEnd(text, 7);
+                        const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+                        window.updateMessages({messages:[{id:'test', role:'assistant', text:'Updated [p3]',
+                            status:'complete', sources:[{id:'p3',page:2}]}], dark:false});
+                        const result = [sel.toString(), document.querySelectorAll('a.select-text').length];
+                        sel.removeAllRanges();
+                        return result;
+                    })()
+                """.trimIndent()) { selection.set(it) }
+            }
+            compose.waitUntil(5_000) { selection.get().isNotBlank() }
+            assertEquals("[\"Explain\",2]", selection.get())
+            compose.waitUntil(5_000) {
+                context.runOnUiThread { web(context.window.decorView)?.evaluateJavascript("document.body.textContent.includes('Updated')") { result.set(it) } }
+                result.get() == "true"
+            }
             context.runOnUiThread { web(context.window.decorView)?.evaluateJavascript("document.querySelector('a.citation').click()", null) }
             compose.waitUntil(5_000) { model.get().state.value.page == 2 }
             compose.onNodeWithText("第 3 / 3 页").assertExists()

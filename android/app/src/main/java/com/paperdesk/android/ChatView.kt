@@ -9,8 +9,11 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
@@ -23,10 +26,12 @@ import java.io.ByteArrayInputStream
 @Composable
 fun ChatHistory(messages: List<Message>, modifier: Modifier = Modifier, onSource: (Int) -> Unit, compact: Boolean = false) {
     val context = LocalContext.current; val dark = isSystemInDarkTheme()
+    var selecting by remember { mutableStateOf<String?>(null) }
+    val currentMessages = rememberUpdatedState(messages)
     val click = rememberUpdatedState(onSource)
     val allowed = rememberUpdatedState(messages.flatMap { it.sources }.map { it.page }.toSet())
     val payload = JSONObject().put("dark", dark).put("compact", compact).put("messages", JSONArray().apply {
-        messages.forEach { message -> put(JSONObject().put("role", message.role).put("text", message.text).put("status", message.status)
+        messages.forEach { message -> put(JSONObject().put("id", message.id).put("role", message.role).put("text", message.text).put("status", message.status)
             .put("sources", JSONArray().apply { message.sources.distinctBy { it.page }.forEach { put(JSONObject().put("id", it.id).put("page", it.page)) } })) }
     }).toString()
     val latestPayload = rememberUpdatedState(payload)
@@ -52,6 +57,10 @@ fun ChatHistory(messages: List<Message>, modifier: Modifier = Modifier, onSource
                         val page = url.lastPathSegment?.removePrefix("p")?.toIntOrNull()?.minus(1)
                         if (page != null && page in allowed.value) click.value(page)
                     }
+                    if (url.scheme == "paperdesk" && url.host == "select" && request.isForMainFrame && request.hasGesture()) {
+                        // Only resolve an existing message. The link can't supply text or trigger a share.
+                        selecting = currentMessages.value.firstOrNull { it.id == url.lastPathSegment }?.text?.takeIf { it.isNotBlank() }
+                    }
                     return true
                 }
                 override fun onPageFinished(view: WebView, url: String) {
@@ -65,4 +74,5 @@ fun ChatHistory(messages: List<Message>, modifier: Modifier = Modifier, onSource
         it.evaluateJavascript("window.updateMessages && window.updateMessages(JSON.parse(${JSONObject.quote(payload)}))", null)
     })
     DisposableEffect(view) { onDispose { view.stopLoading(); view.destroy() } }
+    selecting?.let { TextSelectionDialog("消息 · 选取文字", it) { selecting = null } }
 }

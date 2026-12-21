@@ -91,6 +91,7 @@ fun PaperDeskApp(model: PaperDeskModel) {
 
 @Composable
 private fun LibraryScreen(model: PaperDeskModel, state: AppState, onImport: () -> Unit, onSettings: () -> Unit, onTasks: () -> Unit, onCloud: () -> Unit, onArxiv: (String) -> Unit) {
+    val context = LocalContext.current
     val cloud by model.cloud.state.collectAsStateWithLifecycle()
     var query by rememberSaveable { mutableStateOf("") }
     var folder by rememberSaveable { mutableStateOf("*") }
@@ -158,7 +159,16 @@ private fun LibraryScreen(model: PaperDeskModel, state: AppState, onImport: () -
                                 Text("${FolderRules.path(paper.folderId, folders)} · ${paper.pageCount} 页", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
                                 LinearProgressIndicator(progress = { (paper.page + 1).toFloat() / paper.pageCount }, modifier = Modifier.fillMaxWidth().padding(top = 12.dp).height(3.dp))
                             }
-                            IconButton(onClick = { moving = paper }) { Icon(Icons.AutoMirrored.Outlined.DriveFileMove, "移动论文") }
+                            Box {
+                                var actions by remember { mutableStateOf(false) }
+                                IconButton(onClick = { actions = true }) { Icon(Icons.Outlined.MoreVert, "论文操作") }
+                                DropdownMenu(actions, { actions = false }) {
+                                    DropdownMenuItem(text = { Text("移动论文") }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.DriveFileMove, null) },
+                                        onClick = { actions = false; moving = paper })
+                                    DropdownMenuItem(text = { Text("分享整篇 PDF") }, leadingIcon = { Icon(Icons.Outlined.Share, null) },
+                                        onClick = { actions = false; Sharing.sharePaper(context, paper, model.store.file(paper)) })
+                                }
+                            }
                         }
                     }
                 }
@@ -263,6 +273,8 @@ private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () 
     val paper = state.paper!!; val pdfState = rememberPdfViewerState(); val coroutine = rememberCoroutineScope()
     var tab by rememberSaveable { mutableIntStateOf(0) }; var selection by remember { mutableStateOf(emptyList<Source>()) }
     var translating by remember { mutableStateOf<List<Source>?>(null) }
+    var selecting by remember { mutableStateOf<Source?>(null) }
+    var shareMenu by remember { mutableStateOf(false) }
     var chatScope by rememberSaveable { mutableStateOf(Scope.AUTO) }
     var draft by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     LaunchedEffect(state.messages.lastOrNull { it.role == "user" }?.id) {
@@ -277,6 +289,11 @@ private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () 
         if (uri != null) coroutine.launch(Dispatchers.IO) { try { context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(model.store.exportNotes(paper)) } ?: error("无法写入文件") } catch (_: Exception) { model.error("笔记导出失败，请重新选择保存位置。") } }
     }
     fun go(page: Int) { pendingPage = page; pinnedPage = page; tab = 0; model.page(page); coroutine.launch { pdfState.scrollToPage(page) } }
+    fun selectPageText() {
+        val text = state.pages[state.page]
+        if (text.isNullOrBlank()) model.error("本页没有可选取的正文。扫描图片、未索引页面或较旧系统可能无法提取文字。")
+        else selecting = Source(state.page, text)
+    }
     fun captureSelection(): List<Source> {
         val value = pdfState.currentSelection as? TextSelection ?: return emptyList()
         val pages = value.bounds.map { it.pageNum }.distinct().sorted()
@@ -296,6 +313,20 @@ private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () 
     Scaffold(topBar = {
         TopAppBar(title = { Text(paper.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium) }, navigationIcon = { IconButton(onClick = model::closeReader) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回论文库") } }, actions = {
             IconButton(onClick = { search = true }) { Icon(Icons.Outlined.Search, "搜索正文") }
+            Box {
+                IconButton(onClick = { shareMenu = true }) { Icon(Icons.Outlined.Share, "分享") }
+                DropdownMenu(shareMenu, { shareMenu = false }) {
+                    val selected = (pdfState.currentSelection as? TextSelection)?.text?.toString().orEmpty()
+                    DropdownMenuItem(text = { Text(if (selected.isNotBlank()) "分享选中文字" else "选取本页文字") },
+                        leadingIcon = { Icon(Icons.Outlined.TextFields, null) }, enabled = !state.loading,
+                        onClick = {
+                            shareMenu = false
+                            if (selected.isNotBlank()) Sharing.shareText(context, selected) else selectPageText()
+                        })
+                    DropdownMenuItem(text = { Text("分享整篇 PDF") }, leadingIcon = { Icon(Icons.Outlined.PictureAsPdf, null) },
+                        onClick = { shareMenu = false; Sharing.sharePaper(context, paper, model.store.file(paper)) })
+                }
+            }
             TextButton(onClick = onSettings, modifier = Modifier.semantics { contentDescription = "模型设置" }) { Text("模型设置") }
         })
     }) { padding -> BoxWithConstraints(Modifier.padding(padding).fillMaxSize()) {
@@ -305,6 +336,7 @@ private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () 
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { jump = true }) { Text("第 ${state.page + 1} / ${paper.pageCount} 页") }
                 Spacer(Modifier.weight(1f))
+                if (wide || tab == 0) TextButton(onClick = ::selectPageText, enabled = !state.loading) { Text("选取文字") }
                 IconButton(onClick = { go((state.page - 1).coerceAtLeast(0)) }, enabled = state.page > 0) { Icon(Icons.Outlined.ChevronLeft, "上一页") }
                 IconButton(onClick = { go((state.page + 1).coerceAtMost(paper.pageCount - 1)) }, enabled = state.page < paper.pageCount - 1) { Icon(Icons.Outlined.ChevronRight, "下一页") }
             }
@@ -314,6 +346,10 @@ private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () 
                         onFirstContentLoad = { coroutine.launch { val target = pendingPage ?: state.page; pdfState.scrollToPage(target); model.page(target); pendingPage = null } },
                         onUrlLinkClicked = { true },
                         appendContextMenuComponents = {
+                            item("shareText", "分享文字", "仅分享选中的文字") {
+                                val text = (pdfState.currentSelection as? TextSelection)?.text?.toString().orEmpty()
+                                if (Sharing.shareText(context, text)) close()
+                            }
                             item("translate", "翻译选区", "使用模型翻译选中内容") { translating = captureSelection(); close() }
                             item("ask", "讨论选区", "与模型讨论选中内容") { selection = captureSelection(); chatScope = Scope.SELECTION; tab = 1; close() }
                             item("note", "记笔记", "为选中内容记录笔记") { selection = captureSelection(); note = true; close() }
@@ -337,6 +373,7 @@ private fun ReaderScreen(model: PaperDeskModel, state: AppState, onSettings: () 
             }
         }
     } }
+    selecting?.let { page -> TextSelectionDialog("第 ${page.page + 1} 页 · 选取文字", page.text) { selecting = null } }
     if (note) NoteDialog(selection, { note = false }) { model.addNote(it, selection); note = false }
     translating?.let { original -> TranslationDialog(original, state, onSettings, { translating = null }) { target ->
         selection = original; chatScope = Scope.SELECTION; translating = null
@@ -414,6 +451,7 @@ internal fun TranslationDialog(original: List<Source>, state: AppState, settings
 @Composable
 private fun NotesPane(notes: List<Note>, add: () -> Unit, onPage: (Int) -> Unit, delete: (Note) -> Unit, export: () -> Unit) {
     var deleting by remember { mutableStateOf<Note?>(null) }
+    var selecting by remember { mutableStateOf<Note?>(null) }
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             FilledTonalButton(onClick = add) { Icon(Icons.Outlined.Add, null); Text("记笔记") }
@@ -422,11 +460,24 @@ private fun NotesPane(notes: List<Note>, add: () -> Unit, onPage: (Int) -> Unit,
         if (notes.isEmpty()) Text("记录读到的想法，也可以在原文中长按选择文字后记笔记。", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 30.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) { items(notes, key = { it.id }) { note -> Card {
             Column(Modifier.padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) { TextButton(onClick = { onPage(note.page) }) { Text("第 ${note.page + 1} 页") }; Spacer(Modifier.weight(1f)); IconButton(onClick = { deleting = note }) { Icon(Icons.Outlined.DeleteOutline, "删除笔记") } }
-                if (note.quote.isNotBlank()) Text(note.quote, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 10.dp))
-                Text(note.body)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { onPage(note.page) }) { Text("第 ${note.page + 1} 页") }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = { selecting = note }) { Text("选取文字") }
+                    IconButton(onClick = { deleting = note }) { Icon(Icons.Outlined.DeleteOutline, "删除笔记") }
+                }
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Column {
+                        if (note.quote.isNotBlank()) Text(note.quote, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 10.dp))
+                        Text(note.body)
+                    }
+                }
             }
         } } }
+    }
+    selecting?.let { note ->
+        val text = listOf(note.quote, note.body).filter { it.isNotBlank() }.joinToString("\n\n")
+        TextSelectionDialog("笔记 · 选取文字", text) { selecting = null }
     }
     deleting?.let { note -> AlertDialog(onDismissRequest = { deleting = null }, title = { Text("删除这条笔记？") }, text = { Text("删除后无法恢复，原始 PDF 不受影响。") }, confirmButton = { TextButton(onClick = { delete(note); deleting = null }) { Text("删除") } }, dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } }) }
 }

@@ -1,5 +1,15 @@
 'use strict';
+// Keep the DOM under Android's selection handles stable while a response is streaming.
+let pendingUpdate = null;
+document.addEventListener('selectionchange', () => {
+    if (pendingUpdate && window.getSelection().isCollapsed) window.updateMessages(pendingUpdate);
+});
 window.updateMessages = payload => {
+    if (!window.getSelection().isCollapsed) {
+        pendingUpdate = payload;
+        return;
+    }
+    pendingUpdate = null;
     const nearBottom = window.innerHeight + window.scrollY >= document.body.scrollHeight - 120;
     document.documentElement.classList.toggle('dark', payload.dark);
     document.body.classList.toggle('compact', !!payload.compact);
@@ -15,7 +25,16 @@ window.updateMessages = payload => {
         const body = document.createElement('div'); body.className = 'body';
         if (message.role === 'user') { body.textContent = message.text; body.style.whiteSpace = 'pre-wrap'; }
         else body.innerHTML = PaperDeskMarkup.render(message.text, message.sources);
-        if (!payload.compact) section.append(header);
+        if (!payload.compact) {
+            if (message.text.trim()) {
+                const select = document.createElement('a');
+                select.className = 'select-text';
+                select.href = 'paperdesk://select/' + encodeURIComponent(message.id);
+                select.textContent = '选取文字';
+                header.append(select);
+            }
+            section.append(header);
+        }
         section.append(body);
         if (!payload.compact && message.sources.length) {
             const sources = document.createElement('div'); sources.className = 'sources';
