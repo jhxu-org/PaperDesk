@@ -13,7 +13,7 @@ struct CloudSettingsView: View {
                 Image(systemName: "icloud").font(.system(size: 30, weight: .light)).foregroundStyle(Palette.accent)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("百度网盘").font(.title2.weight(.semibold))
-                    Text(cloud.connected ? "已连接 · \(cloud.accountName ?? "百度账号")" : "保存论文与笔记，在需要时恢复")
+                    Text(cloud.connected ? "已连接 · \(cloud.accountName ?? "百度账号")" : "同步论文、目录和笔记")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -21,6 +21,26 @@ struct CloudSettingsView: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
+                    GroupBox {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Toggle("自动同步", isOn: Binding(get: { cloud.automatic }, set: { cloud.setAutomatic($0) }))
+                                    .toggleStyle(.switch)
+                                    .disabled(!cloud.automatic && (!cloud.connected || cloud.busy || model.repository == nil))
+                                Spacer()
+                                Button("立即同步") { model.persistProgress(); cloud.syncNow() }
+                                    .disabled(!cloud.connected || cloud.busy || model.repository == nil)
+                            }
+                            Text("Mac 运行时，本机修改约 5 秒后上传，每 30 秒检查云端。新论文会下载到 Mac，手机仍按需下载。")
+                                .font(.callout).fixedSize(horizontal: false, vertical: true)
+                            Text("合并文件夹、论文、高亮和笔记，保留本机阅读位置。AI 对话和模型密钥不会上传。")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            if let date = cloud.lastSync { Text("上次同步 \(date.formatted(date: .abbreviated, time: .standard))").font(.caption).foregroundStyle(.secondary) }
+                            if cloud.busy && !cloud.signingIn { ProgressView(value: cloud.progress) }
+                            Text(cloud.status).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            if let error = cloud.error { Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                    } label: { Label("书库同步", systemImage: "arrow.triangle.2.circlepath").font(.headline) }
                     GroupBox {
                         VStack(alignment: .leading, spacing: 12) {
                             LabeledContent("AppKey") { TextField("开放平台应用 AppKey", text: $cloud.appKey).textFieldStyle(.roundedBorder) }
@@ -63,12 +83,12 @@ struct CloudSettingsView: View {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("保存整个书库：PDF 原文件、文件夹、阅读进度、高亮和笔记。每次保存生成独立版本，另附可直接阅读的 Markdown 笔记。")
                                 .font(.callout).fixedSize(horizontal: false, vertical: true)
-                            Text("按需手动保存。模型密钥和 AI 对话不会上传。")
+                            Text(cloud.automatic ? "自动同步已开启。需要马上合并并保存时，请用上方的「立即同步」。" : "手动保存只包含本机书库。需要合并其他设备的更新时，请使用「立即同步」。")
                                 .font(.caption).foregroundStyle(.secondary)
                             HStack {
                                 Button("保存到百度网盘") {
                                     if let repository = model.repository { cloud.save(repository: repository, progressPersist: model.persistProgress) }
-                                }.buttonStyle(.borderedProminent).disabled(!cloud.connected || cloud.busy || model.repository == nil)
+                                }.buttonStyle(.borderedProminent).disabled(cloud.automatic || !cloud.connected || cloud.busy || model.repository == nil)
                                 if let date = cloud.lastSavedAt {
                                     Text("上次保存 \(date.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
                                 }
@@ -95,14 +115,7 @@ struct CloudSettingsView: View {
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
                     } label: { Text("恢复书库").font(.headline) }
-                    VStack(alignment: .leading, spacing: 8) {
-                        if cloud.busy {
-                            if cloud.signingIn { ProgressView().controlSize(.small) }
-                            else { ProgressView(value: cloud.progress) }
-                        }
-                        Text(cloud.status).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                        if let error = cloud.error { Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
-                    }
+                    if cloud.signingIn { ProgressView().controlSize(.small) }
                 }.padding(24)
             }
             Divider()
@@ -119,7 +132,7 @@ struct CloudSettingsView: View {
             .onChange(of: cloud.secret) { _, _ in cloud.invalidateVersions() }
             .confirmationDialog("恢复所选云端版本？", isPresented: $confirmRestore, titleVisibility: .visible) {
                 Button("合并到本机书库") {
-                    if let repository = model.repository { cloud.restore(repository: repository, completed: model.cloudRestoreCompleted) }
+                    if let repository = model.repository { cloud.restore(repository: repository) { model.cloudRestoreCompleted() } }
                 }
                 Button("取消", role: .cancel) { }
             } message: { Text("新增论文会被下载，已有论文保持不变。云端笔记与本机笔记不同时会分别保留。") }

@@ -25,17 +25,131 @@ final class CloudModel: ObservableObject {
     @Published var versions: [BaiduFile] = []
     @Published var selectedVersion: Int64?
     @Published var lastSavedAt: Date?
+    @Published private(set) var automatic = false
+    @Published private(set) var syncing = false
+    @Published private(set) var lastSync: Date?
     @Published private(set) var connected = false
     @Published var rememberCredentials = true
     @Published private(set) var credentialReadFailed = false
     private var credentials: BaiduCredentials?
     private var task: Task<Void, Never>?
+    private weak var owner: AppModel?
+    private var scheduled: Task<Void, Never>?
+    private var retryDelay = 30
+    private var lastCheck: Date?
+    private var revision: String?
+    private var pendingChanges = true
     private let client = BaiduNetdiskClient()
     private var loaded = false
     private let defaults: UserDefaults
     private let keychainAccount = "baidu-netdisk.credentials"
     init() {
         defaults = Bundle.main.bundleIdentifier == "com.paperdesk.mac.uitests" ? UserDefaults(suiteName: "com.paperdesk.mac.tests")! : .standard
+    }
+    func attach(to model: AppModel) {
+        owner = model
+        model.repository?.database.onLibraryChange = { [weak self] in self?.localChanged() }
+        guard model.cloudBackupEnabled, model.repository != nil else { return }
+        automatic = defaults.bool(forKey: "baiduAutoSync")
+        lastSync = defaults.object(forKey: "baiduLastSync") as? Date
+        if automatic {
+            pendingChanges = true
+            load()
+            schedule(after: 0)
+        }
+    }
+
+    func setAutomatic(_ enabled: Bool) {
+        automatic = enabled
+        defaults.set(enabled && rememberCredentials, forKey: "baiduAutoSync")
+        scheduled?.cancel()
+        scheduled = nil
+        if enabled {
+            pendingChanges = true
+            retryDelay = 30
+            schedule(after: 0)
+        } else if syncing {
+            cancel()
+        }
+    }
+
+    private var canSync: Bool {
+        owner?.cloudBackupEnabled == true && connected && !credentialReadFailed &&
+        appKey == credentials?.appKey && secret == credentials?.secret &&
+        remoteRoot == defaults.string(forKey: "baiduRoot")
+    }
+    private func localChanged() {
+        pendingChanges = true
+        schedule(after: 5)
+    }
+    func becameActive() {
+        if !pendingChanges, Date().timeIntervalSince(lastCheck ?? .distantPast) > 10 { schedule(after: 0) }
+    }
+    private func schedule(after seconds: Int) {
+        guard automatic, canSync else { return }
+        scheduled?.cancel()
+        scheduled = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            guard let self, self.automatic, self.canSync else { return }
+            self.scheduled = nil
+            if self.busy || self.owner?.isMovingStorage == true { self.schedule(after: 5); return }
+            self.syncNow(poll: true)
+        }
+    }
+
+    func syncNow(poll: Bool = false) {
+        guard !busy, let owner, !owner.isMovingStorage, let repository = owner.repository else { return }
+        guard canSync else { error = "请先保存配置并连接百度网盘。"; return }
+        scheduled?.cancel()
+        scheduled = nil
+        let onlyCheckVersion = poll && !pendingChanges && revision != nil
+        pendingChanges = false
+        busy = true; syncing = true; error = nil; progress = 0
+        status = "正在检查云端书库…"
+        let root = remoteRoot
+        let destination = appKey + "/" + (accountName ?? "")
+        task = Task { [weak self] in
+            guard let self else { return }
+            var delay = 30
+            defer {
+                self.busy = false; self.syncing = false
+                self.lastCheck = Date()
+                if self.scheduled == nil { self.schedule(after: delay) }
+            }
+            do {
+                let storage = try await self.storage()
+                try Task.checkCancellation()
+                if onlyCheckVersion,
+                   try await (CloudTransfer.snapshots(root: root, storage: storage).first?.name ?? "") == self.revision {
+                    self.status = "书库已是最新。"
+                } else {
+                    let result = try await CloudSync.run(repository: repository, root: root, destination: destination, storage: storage) { [weak self] message, fraction in
+                        await self?.update(message, fraction)
+                    }
+                    self.revision = result.version
+                    if result.changed { self.owner?.cloudRestoreCompleted(openFirst: false) }
+                    if result.uploaded {
+                        self.lastSavedAt = Date()
+                        self.defaults.set(self.lastSavedAt, forKey: "baiduLastSaved")
+                    }
+                    self.status = "已同步 \(result.folders) 个文件夹、\(result.papers) 篇论文和 \(result.notes) 条笔记。"
+                }
+                try Task.checkCancellation()
+                self.retryDelay = 30
+                self.lastSync = Date(); self.progress = 1
+                self.defaults.set(self.lastSync, forKey: "baiduLastSync")
+            } catch {
+                // Downloads are committed before publishing. Show them even if the upload failed.
+                self.owner?.cloudRestoreCompleted(openFirst: false)
+                self.pendingChanges = true
+                self.report(error)
+                delay = error is CloudSyncError ? 5 : self.retryDelay
+                if self.automatic && !Task.isCancelled {
+                    self.status = "同步未完成，\(delay) 秒后重试。"
+                    self.retryDelay = min(300, self.retryDelay * 2)
+                }
+            }
+        }
     }
     func load() {
         guard !loaded else { return }
@@ -50,6 +164,7 @@ final class CloudModel: ObservableObject {
             }
             rememberCredentials = !Keychain.isSessionOnly(account: keychainAccount)
             loaded = true; credentialReadFailed = false
+            if automatic { schedule(after: 0) }
         } catch { credentialReadFailed = true; self.error = "无法读取网盘凭据：\(error.localizedDescription)" }
     }
     func saveConfiguration() throws {
@@ -63,9 +178,16 @@ final class CloudModel: ObservableObject {
         try store()
         loaded = true; credentialReadFailed = false
         let changedDestination = defaults.string(forKey: "baiduRoot") != root || defaults.string(forKey: "baiduAppKey") != key
-        if changedDestination { versions = []; selectedVersion = nil; lastSavedAt = nil; defaults.removeObject(forKey: "baiduLastSaved") }
+        if changedDestination {
+            setAutomatic(false)
+            versions = []; selectedVersion = nil; lastSavedAt = nil; lastSync = nil; revision = nil
+            defaults.removeObject(forKey: "baiduLastSaved")
+            defaults.removeObject(forKey: "baiduLastSync")
+        }
         appKey = key; self.secret = secret; remoteRoot = root
         defaults.set(root, forKey: "baiduRoot"); defaults.set(key, forKey: "baiduAppKey")
+        if !rememberCredentials { defaults.set(false, forKey: "baiduAutoSync") }
+        if automatic { schedule(after: 5) }
     }
     private func store() throws {
         if let credentials { try Keychain.write(String(data: JSONEncoder().encode(credentials), encoding: .utf8)!, account: keychainAccount, remember: rememberCredentials) }
@@ -90,7 +212,9 @@ final class CloudModel: ObservableObject {
                         // Persist refreshed credentials before requesting optional account information.
                         try store(); connected = true
                         let name = try await client.accountName(token: token.accessToken)
+                        if let accountName, accountName != name { setAutomatic(false); revision = nil; lastSync = nil; defaults.removeObject(forKey: "baiduLastSync") }
                         credentials?.accountName = name; accountName = name; try store()
+                        if automatic { pendingChanges = true; schedule(after: 0) }
                         status = "已连接百度网盘，可以保存书库。"; return
                     } catch BaiduError.oauth("authorization_pending") { continue }
                     catch BaiduError.oauth("slow_down") { interval = min(30, interval + 5); continue }
@@ -170,12 +294,18 @@ final class CloudModel: ObservableObject {
         if Task.isCancelled || failure is CancellationError { status = "操作已取消。已完成的云端版本和本地内容均保留。" }
         else { error = failure.localizedDescription; status = "操作未完成，可重新尝试。" }
     }
-    func invalidateVersions() { if !busy { versions = []; selectedVersion = nil } }
+    func invalidateVersions() {
+        guard !busy else { return }
+        versions = []; selectedVersion = nil
+        if automatic && canSync { schedule(after: 5) }
+        else if automatic { status = "配置已修改，自动同步暂停。请保存配置或还原修改。" }
+    }
     func cancel() { task?.cancel() }
     func disconnect() {
         guard !busy else { return }
         do {
             try Keychain.write("", account: keychainAccount, remember: rememberCredentials)
+            setAutomatic(false); revision = nil; lastSync = nil; defaults.removeObject(forKey: "baiduLastSync")
             credentials = nil; secret = ""; accountName = nil; connected = false; versions = []; selectedVersion = nil
             status = rememberCredentials ? "已移除本机授权。云端文件仍保留。" : "已结束本次连接；原有钥匙串记录未修改。"
             error = nil

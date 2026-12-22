@@ -167,6 +167,11 @@ extension PaperDeskCoreTests {
 private actor MemoryCloud: CloudStorage {
     var bytes: [String: Data] = [:]
     var uploads: [String] = []
+    var downloads: [String] = []
+    var competing: (String, Data)?
+    func publishDuringNextUpload(_ snapshot: CloudSnapshot, root: String) throws {
+        competing = (root + "/snapshots/" + snapshot.filename, try snapshot.encoded())
+    }
     let failPDF: Bool
     init(failPDF: Bool = false) { self.failPDF = failPDF }
     func ensureDirectory(_ path: String) async throws { }
@@ -180,14 +185,159 @@ private actor MemoryCloud: CloudStorage {
         try Task.checkCancellation()
         if failPDF && path.hasSuffix(".pdf") { throw BaiduError.network(-1005) }
         uploads.append(path); bytes[path] = try Data(contentsOf: file)
+        if let (key, data) = competing { bytes[key] = data; competing = nil }
     }
     func download(_ file: BaiduFile, to destination: URL, limit: Int) async throws {
+        downloads.append(file.path)
         guard let data = bytes[file.path], data.count <= limit else { throw BaiduError.invalidResponse }
         try data.write(to: destination)
     }
 }
 
 extension PaperDeskCoreTests {
+    @MainActor
+    func testAutomaticSync() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = try DocumentRepository(root: root.appending(path: "a"))
+        let b = try DocumentRepository(root: root.appending(path: "b"))
+        let storage = MemoryCloud()
+        let path = "/apps/Test"
+        func sync(_ repository: DocumentRepository) async throws -> CloudSyncResult {
+            try await CloudSync.run(repository: repository, root: path, destination: "test", storage: storage) { _, _ in }
+        }
+        let empty = try await sync(a)
+        try XCTAssertFalse(empty.uploaded)
+        let parent = LibraryFolder(name: "Research")
+        var child = LibraryFolder(name: "Read", parentID: parent.id)
+        let spare = LibraryFolder(name: "Empty", parentID: child.id)
+        for f in [parent, child, spare] { try a.database.save(f) }
+        let file = root.appending(path: "example.pdf")
+        try makePDF(at: file, pages: ["Sample first", "Second page"])
+        var doc = try a.importPDF(from: file)
+        doc.folderID = child.id
+        try a.database.save(doc)
+        var note = ReadingNote(documentID: doc.id, page: 0, quote: "Sample", body: "First note")
+        try a.database.save(note)
+        let first = try await sync(a)
+        try XCTAssertTrue(first.uploaded)
+        try XCTAssertEqual(first.folders, 3)
+        let sameName = LibraryFolder(name: "Research")
+        try b.database.save(sameName)
+        let pull = try await sync(b)
+        try XCTAssertFalse(pull.uploaded)
+        try XCTAssertEqual(try b.database.folders().count, 3)
+        try XCTAssertEqual(try b.database.folders().first(where: { $0.id == child.id })?.parentID, sameName.id)
+        var second = try XCTUnwrap(b.database.documents().first)
+        try XCTAssertEqual(second.folderID, child.id)
+        try XCTAssertEqual(try b.database.notes(documentID: second.id).count, 1)
+        try CloudArchive.validatePDF(b.url(for: second), paper: CloudArchive.capture(repository: a).papers[0])
+        let oldDownloads = await storage.downloads
+        let noChange = try await sync(DocumentRepository(root: b.root))
+        try XCTAssertFalse(noChange.uploaded)
+        let afterDownloads = await storage.downloads
+        try XCTAssertEqual(afterDownloads, oldDownloads)
+        let oldUploads = await storage.uploads
+        try XCTAssertEqual(oldUploads.filter { $0.hasSuffix(".json") }.count, 1)
+
+        // Two independent edits, a new PDF, a remote move and renamed nested folder.
+        try b.database.save(ReadingNote(documentID: second.id, page: 1, quote: "Page", body: "Second note"))
+        second.currentPage = 1
+        second.folderID = sameName.id
+        try b.database.save(second)
+        child.name = "Read next"; child.parentID = sameName.id
+        try b.database.save(child)
+        try makePDF(at: file, pages: ["Another paper"])
+        _ = try b.importPDF(from: file)
+        _ = try await sync(b)
+        note.body = "First note edited"; try a.database.save(note)
+        let combined = try await sync(a)
+        try XCTAssertTrue(combined.uploaded)
+        try XCTAssertEqual(combined.papers, 2)
+        let local = try XCTUnwrap(a.database.documents().first { $0.id == doc.id })
+        try XCTAssertEqual(local.currentPage, 0)
+        try XCTAssertEqual(local.folderID, parent.id)
+        try XCTAssertEqual(try a.database.folders().first(where: { $0.id == child.id })?.name, "Read next")
+        let bodies = try a.database.notes(documentID: doc.id).map(\.body)
+        try XCTAssertTrue(bodies.contains("First note edited") && bodies.contains("Second note"))
+        try XCTAssertFalse(bodies.contains("First note"))
+        let files = await storage.uploads
+        try XCTAssertEqual(files.filter { $0.hasSuffix(".pdf") }.count, 2)
+        let downloaded = await storage.downloads
+        try XCTAssertEqual(downloaded.filter { $0.hasSuffix(".pdf") }.count, 2)
+        let again = try await sync(a)
+        try XCTAssertFalse(again.uploaded)
+        try XCTAssertFalse(again.changed)
+        let stable = await storage.uploads
+        try XCTAssertEqual(files, stable)
+    }
+
+    @MainActor
+    func testAutomaticSyncInterrupted() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = try DocumentRepository(root: root)
+        let storage = MemoryCloud()
+        let path = "/apps/Sync"
+        var signals = 0
+        repo.database.onLibraryChange = { signals += 1 }
+        let file = root.appending(path: "new.pdf")
+        try makePDF(at: file, pages: ["Test"])
+        let doc = try repo.importPDF(from: file)
+        try repo.database.save(ReadingNote(documentID: doc.id, page: 0, quote: "Test"))
+        let original = signals
+        try repo.database.save(ChatMessage(documentID: doc.id, role: "user", content: "Private conversation"))
+        try XCTAssertEqual(signals, original)
+        try XCTAssertTrue(original > 0)
+        let remote = CloudSnapshot(folders: [LibraryFolder(name: "Mobile")], papers: [])
+        try await storage.publishDuringNextUpload(remote, root: path)
+        do {
+            _ = try await CloudSync.run(repository: repo, root: path, destination: "test", storage: storage) { _, _ in }
+            try XCTFail("A concurrent publish must interrupt a stale upload")
+        } catch CloudSyncError.versionChanged { }
+        let uploads = await storage.uploads
+        try XCTAssertFalse(uploads.contains { $0.hasSuffix(".json") })
+        let retry = try await CloudSync.run(repository: repo, root: path, destination: "test", storage: storage) { _, _ in }
+        try XCTAssertTrue(retry.uploaded)
+        try XCTAssertEqual(retry.folders, 1)
+        try XCTAssertEqual(retry.papers, 1)
+        try XCTAssertEqual(signals, original)
+        let data = await storage.bytes
+        try XCTAssertFalse(data.values.contains { String(decoding: $0, as: UTF8.self).contains("Private conversation") })
+        let versions = try await CloudTransfer.snapshots(root: path, storage: storage)
+        try XCTAssertEqual(versions.first?.name, retry.version)
+    }
+
+    @MainActor
+    func testAutomaticSyncKeepsEditsDuringTransfer() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = try DocumentRepository(root: root.appending(path: "a"))
+        let b = try DocumentRepository(root: root.appending(path: "b"))
+        let storage = MemoryCloud(), path = "/apps/Test"
+        let file = root.appending(path: "fixture.pdf")
+        try makePDF(at: file, pages: ["A"])
+        let first = try a.importPDF(from: file)
+        let duringUpload = ReadingNote(documentID: first.id, page: 0, quote: "Local", body: "Changed during upload")
+        _ = try await CloudSync.run(repository: a, root: path, destination: "test", storage: storage) { _, fraction in
+            if fraction == 0 { try? await a.database.save(duringUpload) }
+        }
+        let followUp = try await CloudSync.run(repository: a, root: path, destination: "test", storage: storage) { _, _ in }
+        try XCTAssertTrue(followUp.uploaded)
+        try XCTAssertEqual(followUp.notes, 1)
+        let localFolder = LibraryFolder(name: "Added during download")
+        let received = try await CloudSync.run(repository: b, root: path, destination: "test", storage: storage) { _, fraction in
+            if fraction == 0 { try? await b.database.save(localFolder) }
+        }
+        try XCTAssertTrue(received.uploaded)
+        try XCTAssertEqual(received.folders, 1)
+        try XCTAssertEqual(received.notes, 1)
+        let roundTrip = try await CloudSync.run(repository: a, root: path, destination: "test", storage: storage) { _, _ in }
+        try XCTAssertTrue(roundTrip.changed)
+        try XCTAssertFalse(roundTrip.uploaded)
+        try XCTAssertEqual(try a.database.folders().first?.id, localFolder.id)
+    }
+
     func testBaiduOAuthAndTransferProtocol() async throws {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [BaiduFixtureProtocol.self]
         let session = URLSession(configuration: config); defer { session.invalidateAndCancel() }

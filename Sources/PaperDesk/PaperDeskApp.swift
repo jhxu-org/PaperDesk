@@ -16,6 +16,7 @@ struct PaperDeskApp: App {
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     model.importPendingBrowserFiles()
+                    model.cloud.becameActive()
                     Self.refreshApplicationIcon()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in model.persistProgress() }

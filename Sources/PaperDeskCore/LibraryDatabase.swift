@@ -4,6 +4,8 @@ import CSQLite
 /// Main-actor confinement keeps the one SQLite connection serialized.
 @MainActor
 public final class LibraryDatabase {
+    /// Only library content is synchronized. Conversation writes never signal a change.
+    public var onLibraryChange: (() -> Void)?
     private var handle: OpaquePointer?
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
@@ -21,6 +23,7 @@ public final class LibraryDatabase {
             try execute("CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, data BLOB NOT NULL)")
             try execute("CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, data BLOB NOT NULL)")
             try execute("CREATE TABLE IF NOT EXISTS folders (id TEXT PRIMARY KEY, data BLOB NOT NULL)")
+            try execute("CREATE TABLE IF NOT EXISTS cloud_sync (destination TEXT PRIMARY KEY, data BLOB NOT NULL)")
             try execute("CREATE INDEX IF NOT EXISTS notes_document ON notes(document_id)")
             try execute("CREATE INDEX IF NOT EXISTS messages_document ON messages(document_id)")
             try execute("PRAGMA user_version = 2")
@@ -85,16 +88,28 @@ public final class LibraryDatabase {
     public func save(_ document: LibraryDocument) throws {
         try execute("INSERT INTO documents (id, fingerprint, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint, data=excluded.data",
                     strings: [document.id, document.fingerprint], data: JSONEncoder().encode(document))
+        onLibraryChange?()
     }
     public func save(_ note: ReadingNote) throws {
         try execute("INSERT INTO notes (id, document_id, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
                     strings: [note.id, note.documentID], data: JSONEncoder().encode(note))
+        onLibraryChange?()
     }
     public func save(_ message: ChatMessage) throws {
         try execute("INSERT INTO messages (id, document_id, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
                     strings: [message.id, message.documentID], data: JSONEncoder().encode(message))
     }
-    public func deleteNote(id: String) throws { try execute("DELETE FROM notes WHERE id = ?", strings: [id]) }
+    public func deleteNote(id: String) throws {
+        try execute("DELETE FROM notes WHERE id = ?", strings: [id])
+        onLibraryChange?()
+    }
+
+    func syncState(_ destination: String) throws -> Data? {
+        try query("SELECT data FROM cloud_sync WHERE destination = ?", strings: [destination]).first
+    }
+    func saveSyncState(_ data: Data, destination: String) throws {
+        try execute("INSERT OR REPLACE INTO cloud_sync (destination, data) VALUES (?, ?)", strings: [destination], data: data)
+    }
 
     public func folders() throws -> [LibraryFolder] {
         try query("SELECT data FROM folders").map { try JSONDecoder().decode(LibraryFolder.self, from: $0) }
@@ -106,6 +121,7 @@ public final class LibraryDatabase {
         let updated = try folders().filter { $0.id != folder.id } + [folder]
         try FolderHierarchy(updated).validate()
         try execute("INSERT INTO folders (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", strings: [folder.id], data: JSONEncoder().encode(folder))
+        onLibraryChange?()
     }
     public func moveDocument(id: String, to folderID: String?) throws {
         if let folderID, try !folders().contains(where: { $0.id == folderID }) { throw PaperDeskError.message("目标文件夹已不存在。") }
@@ -121,6 +137,7 @@ public final class LibraryDatabase {
             }
             for folderID in removed { try execute("DELETE FROM folders WHERE id = ?", strings: [folderID]) }
         }
+        onLibraryChange?()
     }
     public func transaction<T>(_ body: () throws -> T) throws -> T {
         try execute("BEGIN IMMEDIATE")

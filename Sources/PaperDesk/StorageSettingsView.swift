@@ -72,17 +72,20 @@ struct StorageSettingsView: View {
                     }
                     GroupBox {
                         VStack(alignment: .leading, spacing: 12) {
-                            Toggle("启用百度网盘备份（可选）", isOn: $model.cloudBackupEnabled).disabled(cloud.busy)
-                            Text("不启用也可以使用全部本地阅读和笔记功能。启用后可手动备份或恢复论文、文件夹和笔记。")
+                            Toggle("启用百度网盘（可选）", isOn: $model.cloudBackupEnabled).disabled(cloud.busy)
+                            Text("论文和笔记保存在本机。连接网盘后可选择自动同步或手动备份。")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             if model.cloudBackupEnabled {
                                 Button("配置百度网盘…") { showCloud = true }
-                                Text("本地文件继续保存在上方指定的位置。网盘操作按需执行，不会自动上传。")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                if cloud.automatic {
+                                    Label("自动同步已开启", systemImage: "arrow.triangle.2.circlepath").foregroundStyle(Palette.accent)
+                                    if let date = cloud.lastSync { Text("上次同步 \(date.formatted())").font(.caption).foregroundStyle(.secondary) }
+                                    if let error = cloud.error { Text(error).font(.caption).foregroundStyle(.red) }
+                                }
                             }
                             if cloud.busy { Text(cloud.status).font(.caption).foregroundStyle(.secondary) }
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
-                    } label: { Label("云端备份", systemImage: "icloud").font(.headline) }
+                    } label: { Label("云端同步与备份", systemImage: "icloud").font(.headline) }
                 }.disabled(model.isMovingStorage)
                 VStack(alignment: .leading, spacing: 8) {
                     if model.isMovingStorage { ProgressView(value: model.storageProgress) }

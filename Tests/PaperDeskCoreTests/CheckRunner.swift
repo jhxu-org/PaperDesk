@@ -67,6 +67,9 @@ struct CheckRunner {
             ("Cloud restore preserves edits, deduplicates and repairs PDFs", { try suite.testCloudMergeAndRepair() }),
             ("Invalid cloud archives leave the library unchanged", { try suite.testCloudInvalidArchiveIsAtomic() }),
             ("Cloud commit order, incremental save, restore and cancellation", { try await suite.testCloudTransferCommitAndRoundTrip() }),
+            ("Automatic sync reconciles folders, PDF files and notes without duplicate uploads", { try await suite.testAutomaticSync() }),
+            ("Automatic sync detects concurrent publication and retries without uploading chat", { try await suite.testAutomaticSyncInterrupted() }),
+            ("Automatic sync retains user edits made during transfers", { try await suite.testAutomaticSyncKeepsEditsDuringTransfer() }),
             ("Baidu path, redirect and credential encoding constraints", { try suite.testBaiduPathsAndCredentialsEncoding() }),
             ("Baidu OAuth, refresh, multipart upload and download protocol", { try await suite.testBaiduOAuthAndTransferProtocol() }),
             ("Baidu pending, failure, unsafe links and incomplete downloads", { try await suite.testBaiduRejectsUnsafeAndFailedResponses() })

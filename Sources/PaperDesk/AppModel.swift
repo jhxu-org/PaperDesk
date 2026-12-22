@@ -25,7 +25,10 @@ final class AppModel: ObservableObject {
     @Published var storageStatus = ""
     @Published var storageError: String?
     @Published var cloudBackupEnabled: Bool {
-        didSet { defaults.set(cloudBackupEnabled, forKey: "cloudBackupEnabled") }
+        didSet {
+            defaults.set(cloudBackupEnabled, forKey: "cloudBackupEnabled")
+            if !cloudBackupEnabled { cloud.setAutomatic(false) }
+        }
     }
     private let libraryLocation: LibraryLocation
     private var storageTask: Task<Void, Never>?
@@ -167,7 +170,7 @@ final class AppModel: ObservableObject {
         }
         streamResponses = defaults.object(forKey: "apiStreamResponses") as? Bool ?? true
         sendPageImages = visualInputEnabled(baseURL: baseURL, modelName: modelName)
-        // Read Keychain only when the user opens settings or sends a request.
+        // Model credentials are read only for settings and model requests.
         isConfigured = !baseURL.isEmpty && !modelName.isEmpty
         do {
             let root = try libraryLocation.resolve()
@@ -185,6 +188,7 @@ final class AppModel: ObservableObject {
             else if let lastID = defaults.string(forKey: "lastDocument"), documents.contains(where: { $0.id == lastID }) {
                 openDocument(id: lastID)
             }
+            if !isUITesting { cloud.attach(to: self) }
         } catch {
             storageError = "文献库初始化失败：\(error.localizedDescription)"
             showStorageSettings = true
@@ -258,7 +262,11 @@ final class AppModel: ObservableObject {
         let items = try next.database.documents(), newFolders = try next.database.folders()
         let previousID = selectedID, draft = draftQuestion
         indexTask?.cancel(); searchTask?.cancel(); progressTask?.cancel()
+        repository?.database.onLibraryChange = nil
+        // Opening an unrelated library must not silently upload it to the previous destination.
+        if !preserveDraft, repository != nil { cloud.setAutomatic(false) }
         repository = next; importQueue.configure(repository: next)
+        if !isUITesting { cloud.attach(to: self) }
         importQueue.clearFinished()
         documents = items; folders = newFolders
         selectedID = nil; pdfDocument = nil; notes = []; messages = []; outline = []; chunks = []
@@ -336,11 +344,11 @@ final class AppModel: ObservableObject {
             try repository?.database.moveDocument(id: document.id, to: destinationFolderID)
         }
     }
-    func cloudRestoreCompleted() {
+    func cloudRestoreCompleted(openFirst: Bool = true) {
         do {
             try refreshLibrary()
             if let selectedID { notes = try repository?.database.notes(documentID: selectedID) ?? [] }
-            else if let first = documents.first { openDocument(id: first.id) }
+            else if openFirst, let first = documents.first { openDocument(id: first.id) }
         } catch { errorMessage = error.localizedDescription }
     }
 
@@ -461,6 +469,7 @@ final class AppModel: ObservableObject {
     }
     func persistProgress() {
         guard !isMovingStorage, let repository, var document = selectedDocument else { return }
+        guard document.currentPage != currentPage else { return }
         document.currentPage = currentPage
         do {
             try repository.database.save(document)
